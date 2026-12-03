@@ -5,7 +5,7 @@
 # Pi Web Access
 
 > [!NOTE]
-> **This is a fork** of [nicobailon/pi-web-access](https://github.com/nicobailon/pi-web-access). Branch `local_changes` is upstream `0.47.0` plus one commit of fixes:
+> **This is a fork** of [pi-web-access](https://github.com/nicobailon/pi-web-access). Branch `local_changes` is upstream `main` after `0.48.0` (`4427fb2`) plus one commit of fixes:
 >
 > | Change | Why |
 > | --- | --- |
@@ -15,7 +15,7 @@
 > | Strip terminal control and bidi characters from shown text | fetched pages cannot rewrite the terminal |
 > | Detect Pi's proxy dispatcher across class renames | the SSRF guard keeps working behind a proxy after Pi updates |
 >
-> `npm run test:fork` runs the fork's tests (191). 70 of upstream's 1,605 `node --test` tests still expect upstream behaviour. Load it from a clone: `{ "packages": ["/path/to/pi-web-access"] }`. Everything below is upstream's README.
+> `npm run test:fork` runs the fork's tests (190). 52 of upstream's 1,505 `node --test` tests still expect upstream behaviour: fake hosts that the per-hop DNS check rejects, the old proxy rule, and search results that never expire. Load it from a clone: `{ "packages": ["/path/to/pi-web-access"] }`. Everything below is upstream's README.
 
 **Web search, content extraction, and video understanding for Pi agent. OpenAI/Codex search, zero-config Exa search, Brave, Parallel, TinyFish, Searchinfinity, Querit, Tavily, Firecrawl, Jina, Kagi, Bocha, Ollama, AnySearch, Valyu, xAI/Grok, Mistral, Linkup, self-hosted SearXNG, degoog metasearch, self-hosted Crawl4AI extraction, keyless DuckDuckGo, keyless Keenable, optional browser-cookie Gemini Web, Kimi Code Plan search, any other search API you add in config, or bring your own API keys.**
 
