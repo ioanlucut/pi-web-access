@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { isIP } from "node:net";
 import { activityMonitor } from "./activity.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
@@ -15,7 +16,7 @@ function credentialOptions() {
 	let config: Record<string, unknown> = {};
 	if (existsSync(CONFIG_PATH)) {
 		try {
-			const parsed: unknown = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+			const parsed = parseConfigJson(readFileSync(CONFIG_PATH, "utf8"), CONFIG_PATH);
 			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
 			config = parsed as Record<string, unknown>;
 		} catch {

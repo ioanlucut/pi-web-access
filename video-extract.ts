@@ -1,7 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve, extname, basename, join, dirname } from "node:path";
+import pLimit from "p-limit";
+import { awaitWithAbort } from "./abortable.ts";
+import { parseConfigJson } from "./config-json.ts";
 import { activityMonitor } from "./activity.ts";
 import { canAttachImages } from "./feature-config.ts";
 import { isGeminiWebAvailable, queryWithCookies, requestBrowserCookieAccess } from "./gemini-web.ts";
@@ -11,6 +14,22 @@ import { readExecError, trimErrorText, mapFfmpegError, getWebSearchConfigPath, F
 import { getRetrievalOnlyPolicy, retrievalOnlyError } from "./retrieval-only.ts";
 
 const CONFIG_PATH = getWebSearchConfigPath();
+const videoProcessLimit = pLimit(2);
+
+function runVideoProcess(command: string, args: string[], maxBuffer: number, signal?: AbortSignal): Promise<Buffer> {
+	return awaitWithAbort(videoProcessLimit(() => {
+		if (signal?.aborted) throw new Error("Aborted");
+		return new Promise<Buffer>((resolve, reject) => {
+			let output = Buffer.alloc(0);
+			let failure: Error | null = null;
+			const child = execFile(command, args, { encoding: "buffer", timeout: 10000, maxBuffer, signal }, (err, stdout, stderr) => {
+				failure = err ? Object.assign(err, { stderr }) : null;
+				output = stdout;
+			});
+			child.once("close", () => failure ? reject(failure) : resolve(output));
+		});
+	}), signal);
+}
 
 const DEFAULT_VIDEO_PROMPT = `Extract the complete content of this video. Include:
 1. Video title (infer from content if not explicit), duration
@@ -83,13 +102,7 @@ function loadVideoConfig(): VideoConfig {
 	}
 
 	const rawText = readFileSync(CONFIG_PATH, "utf-8");
-	let raw: { video?: { enabled?: boolean; preferredModel?: string; maxSizeMB?: number } };
-	try {
-		raw = JSON.parse(rawText) as { video?: { enabled?: boolean; preferredModel?: string; maxSizeMB?: number } };
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const raw = parseConfigJson(rawText, CONFIG_PATH) as { video?: { enabled?: boolean; preferredModel?: string; maxSizeMB?: number } };
 
 	const v = raw.video ?? {};
 	cachedVideoConfig = {
@@ -186,13 +199,13 @@ export async function extractVideo(
 
 	if (result) {
 		if (canAttachImages()) {
-			const thumbnail = await extractVideoFrame(info.absolutePath);
+			const thumbnail = await extractVideoFrame(info.absolutePath, 1, signal);
 			if (!("error" in thumbnail)) {
 				result.thumbnail = thumbnail;
 			}
 		}
-		activityMonitor.logComplete(activityId, 200);
-		return result;
+		activityMonitor.logComplete(activityId, signal?.aborted ? 0 : 200);
+		return signal?.aborted ? null : result;
 	}
 
 	if (signal?.aborted) {
@@ -211,32 +224,32 @@ function mapFfprobeError(err: unknown): string {
 	return snippet ? `ffprobe failed: ${snippet}` : "ffprobe failed";
 }
 
-export async function extractVideoFrame(filePath: string, seconds: number = 1): Promise<FrameResult> {
+export async function extractVideoFrame(filePath: string, seconds: number = 1, signal?: AbortSignal): Promise<FrameResult> {
 	try {
-		const buffer = execFileSync("ffmpeg", [
+		const buffer = await runVideoProcess("ffmpeg", [
 			"-ss", String(seconds), "-i", filePath,
 			"-frames:v", "1", "-vf", FRAME_SCALE_FILTER, "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
-		], { maxBuffer: 5 * 1024 * 1024, timeout: 10000, stdio: ["pipe", "pipe", "pipe"] });
+		], 5 * 1024 * 1024, signal);
 		if (buffer.length === 0) return { error: "ffmpeg failed: empty output" };
 		return { data: buffer.toString("base64"), mimeType: "image/jpeg" };
 	} catch (err) {
-		return { error: mapFfmpegError(err) };
+		return { error: signal?.aborted ? "Aborted" : mapFfmpegError(err) };
 	}
 }
 
-export async function getLocalVideoDuration(filePath: string): Promise<number | { error: string }> {
+export async function getLocalVideoDuration(filePath: string, signal?: AbortSignal): Promise<number | { error: string }> {
 	try {
-		const output = execFileSync("ffprobe", [
+		const output = (await runVideoProcess("ffprobe", [
 			"-v", "quiet",
 			"-show_entries", "format=duration",
 			"-of", "csv=p=0",
 			filePath,
-		], { timeout: 10000, encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] }).trim();
+		], 1024 * 1024, signal)).toString("utf-8").trim();
 		const duration = Number.parseFloat(output);
 		if (!Number.isFinite(duration)) return { error: "ffprobe failed: invalid duration output" };
 		return duration;
 	} catch (err) {
-		return { error: mapFfprobeError(err) };
+		return { error: signal?.aborted ? "Aborted" : mapFfprobeError(err) };
 	}
 }
 

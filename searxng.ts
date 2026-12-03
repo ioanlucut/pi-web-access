@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomain } from "./domain-filter-normalization.ts";
 import { fetchRemoteUrl, loadSsrfConfig } from "./ssrf-protection.ts";
@@ -40,13 +41,8 @@ function loadConfig(): WebSearchConfig {
 	}
 
 	const raw = readFileSync(CONFIG_PATH, "utf-8");
-	try {
-		cachedConfig = JSON.parse(raw) as WebSearchConfig;
-		return cachedConfig;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	cachedConfig = parseConfigJson(raw, CONFIG_PATH) as WebSearchConfig;
+	return cachedConfig;
 }
 
 function normalizeBaseUrl(value: unknown): string | null {

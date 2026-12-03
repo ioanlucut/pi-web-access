@@ -8,6 +8,7 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { writeFile, mkdir } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { tmpdir } from "node:os";
@@ -84,13 +85,7 @@ export function loadPDFConfig(): PDFConfig {
 	}
 
 	const rawText = readFileSync(CONFIG_PATH, "utf-8");
-	let raw: unknown;
-	try {
-		raw = JSON.parse(rawText) as unknown;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const raw = parseConfigJson(rawText, CONFIG_PATH);
 
 	const root =
 		raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};

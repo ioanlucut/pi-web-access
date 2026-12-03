@@ -1,6 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { lookup as dnsLookup } from "node:dns/promises";
+import { EventEmitter } from "node:events";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import net from "node:net";
+import net, { type LookupFunction } from "node:net";
+import { Agent, Client, Dispatcher1Wrapper, getGlobalDispatcher, Pool } from "undici";
+import { parseConfigJson } from "./config-json.ts";
 import { getActiveProxy, getWebSearchConfigPath, hasScopedProxyDecision, isProxyBypassedUrl, loadConfiguredProxy, normalizeProxyUrl } from "./utils.ts";
 
 const DEFAULT_MAX_REDIRECTS = 5;
@@ -39,13 +43,7 @@ function loadConfigRoot(): Record<string, unknown> | null {
 		return null;
 	}
 
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(raw);
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: ${message}`);
-	}
+	const parsed = parseConfigJson(raw, WEB_SEARCH_CONFIG_PATH);
 
 	const value = parsed && typeof parsed === "object" && !Array.isArray(parsed)
 		? parsed as Record<string, unknown>
@@ -196,6 +194,8 @@ interface ValidationOptions {
 	 * `proxy` configured in web-search.json. A different per-call proxy never
 	 * qualifies. Literal IPs and localhost remain blocked, and NO_PROXY hosts still
 	 * use the local SSRF preflight. This does not configure proxy transport.
+	 * Through any proxy the proxy resolves the hostname again, so the connection-bound
+	 * address check in fetchRemoteUrl cannot apply; only the preflight does.
 	 */
 	trustEnvProxy?: boolean;
 	/** Proxy pinned on the request via `__proxy`; defaults to the scoped proxy, like the transport. */
@@ -212,6 +212,7 @@ interface ParsedCidr {
 
 interface RedirectRequestInitArgs {
 	from: URL;
+	/** The URL requested next; a caller may remove credential query parameters from it. */
 	to: URL;
 	init: RequestInit;
 	response: Response;
@@ -220,9 +221,14 @@ interface RedirectRequestInitArgs {
 interface FetchRemoteOptions extends ValidationOptions {
 	fetch?: Fetch;
 	maxRedirects?: number;
-	onRedirect?: (args: RedirectRequestInitArgs) => RequestInit;
+	onRedirect?: (args: RedirectRequestInitArgs) => RequestInit | Promise<RequestInit>;
 	/** "same-origin" refuses any redirect that leaves the original URL's origin. */
 	redirects?: RedirectPolicy;
+	/**
+	 * Trust the origin of `url` itself: it is an operator-configured API endpoint, sent as before through
+	 * Pi's own transport and allowed on private networks. Every other origin a redirect reaches is checked.
+	 */
+	trustConfiguredOrigin?: boolean;
 }
 
 async function defaultLookup(hostname: string): Promise<LookupAddress[]> {
@@ -230,7 +236,18 @@ async function defaultLookup(hostname: string): Promise<LookupAddress[]> {
 }
 
 export async function validateRemoteUrl(rawUrl: string | URL, options: ValidationOptions = {}): Promise<URL> {
+	return (await validateRemoteTarget(rawUrl, options)).url;
+}
+
+interface ValidatedTarget {
+	url: URL;
+	/** The trusted proxy resolves the hostname, so no local address can be bound to the connection. */
+	proxyResolved: boolean;
+}
+
+async function validateRemoteTarget(rawUrl: string | URL, options: ValidationOptions): Promise<ValidatedTarget> {
 	const url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl);
+	const target = { url, proxyResolved: false };
 	if (url.protocol !== "http:" && url.protocol !== "https:") {
 		throw new Error("Only HTTP and HTTPS URLs can be fetched remotely");
 	}
@@ -238,7 +255,7 @@ export async function validateRemoteUrl(rawUrl: string | URL, options: Validatio
 	const hostname = normalizeHostname(url.hostname);
 	if (!hostname) throw new Error("URL must include a hostname");
 	if (hostname === "localhost") {
-		if (options.allowLoopback === true) return url;
+		if (options.allowLoopback === true) return target;
 		throw new Error(`Blocked internal hostname: ${hostname}`);
 	}
 	if (hostname.endsWith(".localhost")) {
@@ -253,14 +270,14 @@ export async function validateRemoteUrl(rawUrl: string | URL, options: Validatio
 			? [...allowRanges, ...parseAllowRanges(LOOPBACK_ALLOW_RANGES)]
 			: allowRanges;
 		assertPublicAddress(hostname, hostname, addressAllowRanges);
-		return url;
+		return target;
 	}
 
 	const trustProxy = options.trustEnvProxy === true;
 	const proxy = options.proxy !== undefined
 		? normalizeProxyUrl(options.proxy, "proxy")
 		: hasScopedProxyDecision() ? getActiveProxy() : undefined;
-	if (proxy === undefined ? shouldTrustEnvProxy(url, trustProxy) : trustProxy && isConfiguredRemoteDnsProxy(url, proxy)) return url;
+	if (proxy === undefined ? shouldTrustEnvProxy(url, trustProxy) : trustProxy && isConfiguredRemoteDnsProxy(url, proxy)) return { url, proxyResolved: true };
 
 	let addresses: LookupAddress[];
 	try {
@@ -277,7 +294,80 @@ export async function validateRemoteUrl(rawUrl: string | URL, options: Validatio
 	for (const { address } of addresses) {
 		assertPublicAddress(address, hostname, allowRanges);
 	}
-	return url;
+	return target;
+}
+
+/**
+ * Connector lookup that repeats the address check on the addresses the socket actually
+ * connects to, so a DNS answer cannot change between preflight and connection. The URL
+ * hostname still drives the Host header, SNI, and certificate verification.
+ */
+function createGuardedLookup(getOptions: () => ValidationOptions): LookupFunction {
+	return (hostname, lookupOptions, callback) => {
+		const options = getOptions();
+		const normalized = normalizeHostname(hostname);
+		const allowRanges = parseAllowRanges(normalized === "localhost" && options.allowLoopback === true
+			? [...(options.allowRanges ?? []), ...LOOPBACK_ALLOW_RANGES]
+			: options.allowRanges);
+		const family = lookupOptions.family === "IPv4" ? 4 : lookupOptions.family === "IPv6" ? 6 : lookupOptions.family;
+		(options.lookup ?? defaultLookup)(normalized).then((resolved) => {
+			const addresses = resolved.filter((address) => family !== 4 && family !== 6 || address.family === family);
+			if (addresses.length === 0) throw new Error(`Failed to resolve ${normalized}: no addresses returned`);
+			for (const { address } of addresses) assertPublicAddress(address, normalized, allowRanges);
+			return addresses;
+		}).then(
+			(addresses) => lookupOptions.all ? callback(null, addresses) : callback(null, addresses[0].address, addresses[0].family),
+			(err: unknown) => callback(err instanceof Error ? err : new Error(String(err)), ""),
+		);
+	};
+}
+
+/** Validation options of the hop whose request opens a connection; per async context, so concurrent calls do not mix. */
+const hopScope = new AsyncLocalStorage<ValidationOptions>();
+
+/**
+ * One guard per set of connection rules, so keep-alive sockets are reused across calls but a socket opened
+ * under permissive rules (allowRanges, allowLoopback, a custom lookup) never serves a stricter call. Its
+ * transport settings mirror Pi's global dispatcher (pi-coding-agent dist/core/http-dispatcher.js). A
+ * connection opened outside any hop scope is checked with the strict defaults.
+ */
+const guardDispatchers = new Map<string, Dispatcher1Wrapper>();
+const lookupIds = new WeakMap<Lookup, number>();
+let nextLookupId = 1;
+
+function ignoreErrors<T extends object>(dispatcher: T): T {
+	EventEmitter.prototype.on.call(dispatcher, "error", () => {});
+	return dispatcher;
+}
+
+/** The guard transport, exported for tests: Pi-equivalent settings, guarded lookup, error listeners on every pool and client. */
+export function createGuardAgent(): Agent {
+	return ignoreErrors(new Agent({
+		allowH2: false, // Pi sends HTTP/1.1 only
+		connect: {
+			autoSelectFamilyAttemptTimeout: 2_000, // Pi: Node's 250 ms default drops valid attempts on high-latency routes
+			lookup: createGuardedLookup(() => hopScope.getStore() ?? {}),
+		},
+		// Same as Pi: every pool and client gets an error listener, so a socket error on an idle connection cannot crash the process.
+		factory: (origin, options: Pool.Options) => options.connections === 1
+			? ignoreErrors(new Client(origin, options))
+			: ignoreErrors(new Pool(origin, { ...options, factory: (poolOrigin, clientOptions) => ignoreErrors(new Client(poolOrigin, clientOptions)) })),
+	}));
+}
+
+function guardDispatcherFor(options: ValidationOptions): Dispatcher1Wrapper {
+	let lookupId = 0;
+	if (options.lookup) {
+		lookupId = lookupIds.get(options.lookup) ?? nextLookupId++;
+		lookupIds.set(options.lookup, lookupId);
+	}
+	const key = JSON.stringify([[...(options.allowRanges ?? [])].sort(), options.allowLoopback === true, lookupId]);
+	let guard = guardDispatchers.get(key);
+	if (!guard) {
+		guard = new Dispatcher1Wrapper(createGuardAgent());
+		guardDispatchers.set(key, guard);
+	}
+	return guard;
 }
 
 export async function fetchRemoteUrl(
@@ -287,12 +377,25 @@ export async function fetchRemoteUrl(
 ): Promise<Response> {
 	const fetchImpl = options.fetch ?? fetch;
 	const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-	let current = await validateRemoteUrl(url, options);
-	const configuredOrigin = current.origin;
+	const configuredOrigin = new URL(url).origin;
+	const isTrusted = (target: URL) => options.trustConfiguredOrigin === true && target.origin === configuredOrigin;
+	// A trusted origin skips validation; proxyResolved leaves it on Pi's transport, without the guard.
+	const resolveTarget = async (target: string | URL, hop: ValidationOptions): Promise<ValidatedTarget> =>
+		isTrusted(new URL(target)) ? { url: new URL(target), proxyResolved: true } : validateRemoteTarget(target, hop);
+	let target = await resolveTarget(url, options);
+	let current = target.url;
 	let requestInit = init;
-
+	let hopOptions: ValidationOptions = options;
+	// Direct connections resolve again inside the connector and re-check those addresses.
+	// A proxy transport (the curl proxy wrapper, or a trusted proxy that resolves names)
+	// ignores this dispatcher: the proxy resolves the hostname itself, so only the
+	// preflight above applies and the proxy's own egress policy covers the connection.
+	// An environment proxy (Pi's global EnvHttpProxyAgent) gets no dispatcher either, so
+	// the request still goes through it; that proxy resolves names, same limit as above.
 	for (let redirects = 0; redirects <= maxRedirects; redirects++) {
-		const response = await fetchImpl(current, { ...requestInit, redirect: "manual" });
+		const hopInit: RequestInit & { dispatcher?: Dispatcher1Wrapper } = { ...requestInit, redirect: "manual" };
+		if (!target.proxyResolved && !isEnvProxied(current)) hopInit.dispatcher = guardDispatcherFor(hopOptions);
+		const response = await hopScope.run(hopOptions, () => fetchImpl(current, hopInit));
 		if (!REDIRECT_STATUSES.has(response.status)) return response;
 
 		const location = response.headers.get("location");
@@ -306,12 +409,15 @@ export async function fetchRemoteUrl(
 		}
 		// allowLoopback exempts an explicitly configured endpoint, never a redirect target: a loopback
 		// base must not be able to pivot the request onto a different loopback origin.
-		current = await validateRemoteUrl(next, next.origin === configuredOrigin ? options : { ...options, allowLoopback: false });
-		if (response.status === 303 || ((response.status === 301 || response.status === 302) && requestInit.method?.toUpperCase() === "POST")) {
+		hopOptions = next.origin === configuredOrigin ? options : { ...options, allowLoopback: false };
+		target = await resolveTarget(next, hopOptions);
+		current = target.url;
+		const method = requestInit.method?.toUpperCase();
+		if ((response.status === 303 && method !== "HEAD") || ((response.status === 301 || response.status === 302) && method === "POST")) {
 			const { body: _body, ...nextInit } = requestInit;
 			requestInit = { ...nextInit, method: "GET" };
 		}
-		if (options.onRedirect) requestInit = options.onRedirect({ from, to: current, init: requestInit, response });
+		if (options.onRedirect) requestInit = await options.onRedirect({ from, to: current, init: requestInit, response });
 	}
 
 	throw new Error(`Too many redirects fetching ${current.toString()}`);
@@ -335,67 +441,62 @@ function domainMatches(hostname: string, entry: string): boolean {
 	return hostname === entry || hostname.endsWith(`.${entry}`);
 }
 
-function getProxyForProtocol(protocol: string): string {
-	const candidates = protocol === "http:"
-		? [process.env.HTTP_PROXY, process.env.http_proxy, process.env.ALL_PROXY, process.env.all_proxy]
-		: protocol === "https:"
-			? [process.env.HTTPS_PROXY, process.env.https_proxy, process.env.HTTP_PROXY, process.env.http_proxy, process.env.ALL_PROXY, process.env.all_proxy]
-			: [];
-	for (const candidate of candidates) {
-		const value = candidate?.trim();
-		if (!value) continue;
-		try {
-			const proxyUrl = new URL(value);
-			if ((proxyUrl.protocol === "http:" || proxyUrl.protocol === "https:") && proxyUrl.hostname) return value;
-		} catch {
-			// Invalid proxy env vars should not weaken local DNS SSRF checks.
-		}
-	}
-	return "";
-}
+const DEFAULT_PORTS: Record<string, number> = { "http:": 80, "https:": 443 };
 
-function hostnameMatchesNoProxy(hostname: string, port: string, entry: string): boolean {
-	const trimmed = entry.trim();
-	if (!trimmed) return false;
-	if (trimmed === "*") return true;
-
-	// NO_PROXY entries may include a port. Strip it only after handling
-	// bracketed IPv6 literals, which can contain several colons.
-	let hostEntry = trimmed;
-	let entryPort: string | undefined;
-	if (hostEntry.startsWith("[")) {
-		const closingBracket = hostEntry.indexOf("]");
-		if (closingBracket >= 0) {
-			const suffix = hostEntry.slice(closingBracket + 1);
-			if (/^:\\d+$/.test(suffix)) entryPort = suffix.slice(1);
-			hostEntry = hostEntry.slice(0, closingBracket + 1);
+/** Port of undici's EnvHttpProxyAgent NO_PROXY rules (env-http-proxy-agent.js), so the guard and Pi's dispatcher agree. */
+function undiciBypassesProxy(url: URL): boolean {
+	const noProxy = process.env.no_proxy ?? process.env.NO_PROXY ?? "";
+	if (!noProxy) return false;
+	if (noProxy === "*") return true;
+	let hostname = url.host.replace(/:\d*$/, "").replace(/^\[(.+)\]$/, "$1").toLowerCase();
+	if (hostname.length > 1 && hostname.endsWith(".")) hostname = hostname.slice(0, -1);
+	const port = Number.parseInt(url.port, 10) || DEFAULT_PORTS[url.protocol] || 0;
+	return noProxy.split(/[,\s]/).some(entry => {
+		if (!entry) return false;
+		const bracketed = entry.match(/^\[(.+)\]:(\d+)$/);
+		let entryHost: string;
+		let entryPort = 0;
+		if (bracketed) {
+			entryHost = bracketed[1];
+			entryPort = Number.parseInt(bracketed[2], 10);
+		} else {
+			const unbracketed = entry.replace(/^\[(.+)\]$/, "$1");
+			const parsed = (unbracketed.match(/:/g) ?? []).length === 1 && unbracketed.match(/^(.+):(\d+)$/);
+			entryHost = parsed ? parsed[1] : unbracketed;
+			entryPort = parsed ? Number.parseInt(parsed[2], 10) : 0;
 		}
-	} else {
-		const colon = hostEntry.lastIndexOf(":");
-		if (colon > -1 && /^\d+$/.test(hostEntry.slice(colon + 1))) {
-			entryPort = hostEntry.slice(colon + 1);
-			hostEntry = hostEntry.slice(0, colon);
-		}
-	}
-	if (entryPort !== undefined && entryPort !== port) return false;
-
-	const normalizedEntry = normalizeHostname(hostEntry);
-	if (!normalizedEntry) return false;
-	if (normalizedEntry === hostname) return true;
-	const suffix = normalizedEntry.startsWith("*.")
-		? normalizedEntry.slice(1)
-		: normalizedEntry.startsWith(".")
-			? normalizedEntry
-			: `.${normalizedEntry}`;
-	return hostname.endsWith(suffix);
+		entryHost = entryHost.replace(/^\*?\./, "").replace(/^(.+)\.$/, "$1").toLowerCase();
+		if (entryPort && entryPort !== port) return false;
+		return hostname === entryHost || hostname.endsWith(`.${entryHost}`);
+	});
 }
 
 function shouldTrustEnvProxy(url: URL, enabled: boolean): boolean {
-	if (!enabled || !getProxyForProtocol(url.protocol)) return false;
-	const hostname = normalizeHostname(url.hostname);
-	const port = url.port || (url.protocol === "https:" ? "443" : "80");
-	const noProxy = process.env.NO_PROXY || process.env.no_proxy || "";
-	return !noProxy.split(",").some(entry => hostnameMatchesNoProxy(hostname, port, entry));
+	return enabled && isEnvProxied(url);
+}
+
+/** The proxy Pi's global EnvHttpProxyAgent sends this URL through, which then resolves the name itself, or null. */
+function envProxyFor(url: URL): string | null {
+	// Brand check: Pi's undici copy is not this module's copy, so instanceof fails, and Pi's bundle renames
+	// the class (EnvHttpProxyAgent2). Only EnvHttpProxyAgent owns undici's "no proxy agent" symbol property.
+	const dispatcher = getGlobalDispatcher();
+	if (!dispatcher || !Object.getOwnPropertySymbols(dispatcher).some(symbol => symbol.description === "no proxy agent")) return null;
+	// The same variables and order as EnvHttpProxyAgent: lowercase first, an empty value counts as set, ALL_PROXY is ignored.
+	const httpProxy = process.env.http_proxy ?? process.env.HTTP_PROXY;
+	const httpsProxy = process.env.https_proxy ?? process.env.HTTPS_PROXY;
+	const proxy = url.protocol === "https:" ? httpsProxy || httpProxy : httpProxy;
+	if (!proxy) return null;
+	try {
+		const proxyUrl = new URL(proxy);
+		if ((proxyUrl.protocol !== "http:" && proxyUrl.protocol !== "https:") || !proxyUrl.hostname) return null;
+	} catch {
+		return null; // Invalid proxy env vars must not weaken local DNS SSRF checks.
+	}
+	return undiciBypassesProxy(url) ? null : proxy;
+}
+
+function isEnvProxied(url: URL): boolean {
+	return envProxyFor(url) !== null;
 }
 
 /** The env proxy validateRemoteUrl trusts to resolve this URL instead of checking DNS locally, or null.
@@ -403,7 +504,7 @@ function shouldTrustEnvProxy(url: URL, enabled: boolean): boolean {
 export function trustedEnvProxyFor(url: URL, trustEnvProxy: boolean): string | null {
 	// IP literals are always checked locally, so they keep connecting directly.
 	if (net.isIP(normalizeHostname(url.hostname))) return null;
-	return shouldTrustEnvProxy(url, trustEnvProxy) ? getProxyForProtocol(url.protocol) : null;
+	return trustEnvProxy ? envProxyFor(url) : null;
 }
 
 /** Only the operator's configured proxy qualifies: a model-supplied per-call proxy must not skip DNS validation. */
@@ -467,6 +568,15 @@ function isBlockedIPv6(address: string): boolean {
 		const ipv4 = [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join(".");
 		return isBlockedIPv4(ipv4);
 	}
+
+	const embeddedIPv4 = (high: number, low: number) => [high >> 8, high & 0xff, low >> 8, low & 0xff].join(".");
+	if (groups.slice(0, 6).every(group => group === 0)) return isBlockedIPv4(embeddedIPv4(groups[6], groups[7])); // IPv4-compatible ::a.b.c.d
+	if (first === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every(group => group === 0)) {
+		return isBlockedIPv4(embeddedIPv4(groups[6], groups[7])); // NAT64 64:ff9b::/96
+	}
+	if (first === 0x2002) return isBlockedIPv4(embeddedIPv4(groups[1], groups[2])); // 6to4 2002::/16
+	if ((first & 0xff00) === 0xff00) return true; // multicast ff00::/8
+	if ((first & 0xffc0) === 0xfec0) return true; // site-local fec0::/10
 
 	return false;
 }

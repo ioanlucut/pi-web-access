@@ -10,6 +10,12 @@ export interface RSCExtractResult {
   content: string;
 }
 
+// Shared references in an acyclic flight graph can expand exponentially, so each extraction is bounded.
+const MAX_RSC_VISITS = 200_000;
+const MAX_RSC_DEPTH = 512;
+const MAX_RSC_EMITTED_CHARS = 1_000_000;
+const RSC_TRUNCATION_MARKER = "\n\n[RSC content truncated]";
+
 export function extractRSCContent(html: string): RSCExtractResult | null {
   if (!html.includes("self.__next_f.push")) {
     return null;
@@ -80,8 +86,55 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
   // Extract markdown from nodes, resolving refs on the fly
   type Node = unknown;
   const visitedRefs = new Set<string>();
+  let visits = 0;
+  let depth = 0;
+  let emittedChars = 0;
+  let tableMarkupChars = 0;
+  let stopped = false;
+  let truncated = false;
+
+  // Visit and character budgets stop the whole extraction; the depth budget skips only the deeper subtree.
+  function traverse<T>(visit: () => T, skipped: T): T {
+    if (stopped || ++visits > MAX_RSC_VISITS) {
+      stopped = truncated = true;
+      return skipped;
+    }
+    if (depth >= MAX_RSC_DEPTH) {
+      truncated = true;
+      return skipped;
+    }
+    depth++;
+    try {
+      return visit();
+    } finally {
+      depth--;
+    }
+  }
+
+  function emit(text: string): string {
+    const room = MAX_RSC_EMITTED_CHARS - emittedChars;
+    if (text.length > room) {
+      stopped = truncated = true;
+      text = text.slice(0, room);
+    }
+    emittedChars += text.length;
+    return text;
+  }
+
+  function reserveTableMarkup(chars: number): boolean {
+    if (tableMarkupChars + chars > MAX_RSC_EMITTED_CHARS) {
+      stopped = truncated = true;
+      return false;
+    }
+    tableMarkupChars += chars;
+    return true;
+  }
 
   function extractNode(node: Node, ctx = { inTable: false, inCode: false }): string {
+    return traverse(() => extractNodeContent(node, ctx), "");
+  }
+
+  function extractNodeContent(node: Node, ctx: { inTable: boolean; inCode: boolean }): string {
     if (node === null || node === undefined) return "";
     
     if (typeof node === "string") {
@@ -98,10 +151,10 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
       }
       // Filter out RSC-specific artifacts, but preserve content inside code blocks
       if (!ctx.inCode && (node === "$undefined" || node === "$" || /^\$[A-Z]/.test(node))) return "";
-      return node.trim() ? node : "";
+      return node.trim() ? emit(node) : "";
     }
     
-    if (typeof node === "number") return String(node);
+    if (typeof node === "number") return emit(String(node));
     if (typeof node === "boolean") return "";
     if (!Array.isArray(node)) return "";
 
@@ -122,7 +175,7 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
         
         // Check for heading components with baseId
         if (props.baseId && props.children) {
-          return `## ${String(props.children)}\n\n`;
+          return `## ${emit(String(props.children))}\n\n`;
         }
         
         visitedRefs.add(refId);
@@ -138,7 +191,9 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
       }
 
       const children = props.children;
-      const content = children ? extractNode(children as Node, ctx) : "";
+      // These tags render their children separately; extracting them here would spend the budget twice.
+      const rendersChildrenSeparately = tag === "code" || tag === "pre" || tag === "table";
+      const content = children && !rendersChildrenSeparately ? extractNode(children as Node, ctx) : "";
 
       switch (tag) {
         case "h1": return `# ${content.trim()}\n\n`;
@@ -171,7 +226,7 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
           return content;
         case "a": {
           const href = props.href as string | undefined;
-          return href && !href.startsWith("#") ? `[${content}](${href})` : content;
+          return href && !href.startsWith("#") ? `[${content}](${emit(href)})` : content;
         }
         default: return content;
       }
@@ -187,6 +242,10 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
     let headerRowCount = 0;
 
     function walkTable(node: unknown, isHeader = false): void {
+      traverse(() => walkTableContent(node, isHeader), undefined);
+    }
+
+    function walkTableContent(node: unknown, isHeader: boolean): void {
       if (node === null || node === undefined) return;
       
       // Handle string refs
@@ -235,6 +294,10 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
     }
 
     function walkCells(node: unknown, cells: string[]): void {
+      traverse(() => walkCellsContent(node, cells), undefined);
+    }
+
+    function walkCellsContent(node: unknown, cells: string[]): void {
       if (node === null || node === undefined) return;
       
       // Handle string refs
@@ -276,12 +339,15 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
     walkTable(props.children);
     if (rows.length === 0) return "";
 
-    const colCount = Math.max(...rows.map(r => r.length));
+    const colCount = rows.reduce((max, r) => Math.max(max, r.length), 0);
     let md = "";
     for (let i = 0; i < rows.length; i++) {
+      // Cell text is already counted by emit; reserve the pipes and padding before building the line.
+      if (!reserveTableMarkup(colCount * 3 + 2)) break;
       const row = rows[i].concat(Array(colCount - rows[i].length).fill(""));
       md += "| " + row.join(" | ") + " |\n";
       if (i === headerRowCount - 1 || (headerRowCount === 0 && i === 0)) {
+        if (!reserveTableMarkup(colCount * 6 + 2)) break;
         md += "| " + Array(colCount).fill("---").join(" | ") + " |\n";
       }
     }
@@ -297,7 +363,7 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
       const cleaned = content
         .replace(/\n{3,}/g, "\n\n")
         .trim();
-      return { title, content: cleaned };
+      return { title, content: truncated ? cleaned + RSC_TRUNCATION_MARKER : cleaned };
     }
   }
 
@@ -334,5 +400,6 @@ export function extractRSCContent(html: string): RSCExtractResult | null {
   }
 
   const content = uniqueParts.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
-  return content.length > 100 ? { title, content } : null;
+  if (content.length <= 100) return null;
+  return { title, content: truncated ? content + RSC_TRUNCATION_MARKER : content };
 }

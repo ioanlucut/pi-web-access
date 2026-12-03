@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import type { ExtractedContent, ExtractOptions } from "./extract.ts";
 import { checkGhAvailable, showGhHint } from "./github-api.ts";
 import { fetchRemoteUrl, loadFetchContentDomainPolicy, loadSsrfConfig } from "./ssrf-protection.ts";
@@ -83,13 +84,7 @@ function loadConfig(): GitHubPrIssueConfig {
 		cachedConfig = defaults;
 		return cachedConfig;
 	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const parsed = parseConfigJson(readFileSync(CONFIG_PATH, "utf-8"), CONFIG_PATH);
 	const root = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
 	const value = root.githubPrIssue;
 	if (value !== undefined && (typeof value !== "object" || value === null || Array.isArray(value))) {

@@ -7,6 +7,41 @@ import type { FindMode } from "./content-find.ts";
 import type { PageExtraction } from "./field-extract.ts";
 import type { RecencyFilter } from "./source-check.ts";
 
+/** Sum of two usages; either side may be absent. */
+export function combineUsage(first: Usage | undefined, second: Usage | undefined): Usage | undefined {
+	if (!first || !second) return first ?? second;
+	return {
+		input: first.input + second.input,
+		output: first.output + second.output,
+		cacheRead: first.cacheRead + second.cacheRead,
+		cacheWrite: first.cacheWrite + second.cacheWrite,
+		...(first.cacheWrite1h !== undefined || second.cacheWrite1h !== undefined
+			? { cacheWrite1h: (first.cacheWrite1h ?? 0) + (second.cacheWrite1h ?? 0) }
+			: {}),
+		...(first.reasoning !== undefined || second.reasoning !== undefined
+			? { reasoning: (first.reasoning ?? 0) + (second.reasoning ?? 0) }
+			: {}),
+		totalTokens: first.totalTokens + second.totalTokens,
+		cost: {
+			input: first.cost.input + second.cost.input,
+			output: first.cost.output + second.cost.output,
+			cacheRead: first.cost.cacheRead + second.cost.cacheRead,
+			cacheWrite: first.cost.cacheWrite + second.cost.cacheWrite,
+			total: first.cost.total + second.cost.total,
+		},
+	};
+}
+
+/** Attaches the usage a failed model call already spent, so callers can still bill it. */
+export function withUsage<T extends Error>(error: T, usage: Usage | undefined): T & { usage?: Usage } {
+	return usage ? Object.assign(error, { usage }) : error;
+}
+
+export function usageOf(error: unknown): Usage | undefined {
+	const usage = error && typeof error === "object" ? (error as { usage?: unknown }).usage : undefined;
+	return usage && typeof usage === "object" ? usage as Usage : undefined;
+}
+
 export type WebToolContent =
 	| { type: "text"; text: string }
 	| { type: "image"; data: string; mimeType: string };
@@ -17,7 +52,7 @@ export interface WebToolResult {
 	isError?: boolean;
 	/** Data for programmatic callers such as Pi codemode scripts; never sent to the model or over MCP. */
 	structuredContent?: WebSearchStructuredContent | FetchContentStructuredContent;
-	/** Combined usage of the model calls the tool made, which Pi adds to the session's totals; absent when it made none. */
+	/** Combined usage of the model calls the tool made (page answers, summaries, query rewrites, failed attempts included), which Pi adds to the session's totals; absent when it made none. */
 	usage?: Usage;
 }
 

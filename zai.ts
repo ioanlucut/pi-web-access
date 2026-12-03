@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { activityMonitor } from "./activity.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
 import { normalizeDomain } from "./domain-filter-normalization.ts";
@@ -19,7 +20,7 @@ const CONFIG_PATH = getWebSearchConfigPath();
 function loadConfig(): Record<string, unknown> {
 	if (!existsSync(CONFIG_PATH)) return {};
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+		const parsed = parseConfigJson(readFileSync(CONFIG_PATH, "utf8"), CONFIG_PATH);
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
 		return parsed as Record<string, unknown>;
 	} catch {

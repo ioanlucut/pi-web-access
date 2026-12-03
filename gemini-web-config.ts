@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { getWebSearchConfigPath } from "./utils.ts";
 
 const CONFIG_PATH = getWebSearchConfigPath();
@@ -71,13 +72,7 @@ function loadConfig(): GeminiWebConfig {
 	}
 
 	const rawText = readFileSync(CONFIG_PATH, "utf-8");
-	let raw: { chromeProfile?: unknown; browserCookies?: unknown; allowBrowserCookies?: unknown };
-	try {
-		raw = JSON.parse(rawText) as { chromeProfile?: unknown; browserCookies?: unknown; allowBrowserCookies?: unknown };
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const raw = parseConfigJson(rawText, CONFIG_PATH) as { chromeProfile?: unknown; browserCookies?: unknown; allowBrowserCookies?: unknown };
 
 	if (raw.chromeProfile !== undefined) {
 		throw new Error(`chromeProfile in ${CONFIG_PATH} is no longer supported; use browserCookies.profile`);
@@ -120,12 +115,6 @@ export function isBrowserCookieAccessAllowed(): boolean {
 	if (!existsSync(CONFIG_PATH)) return false;
 
 	const rawText = readFileSync(CONFIG_PATH, "utf-8");
-	let raw: { allowBrowserCookies?: unknown };
-	try {
-		raw = JSON.parse(rawText) as { allowBrowserCookies?: unknown };
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const raw = parseConfigJson(rawText, CONFIG_PATH) as { allowBrowserCookies?: unknown };
 	return raw.allowBrowserCookies === true;
 }

@@ -8,6 +8,7 @@ import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent } from "./extract.ts";
 import { checkGhAvailable, checkRepoSize, fetchViaApi, showGhHint } from "./github-api.ts";
 import { getWebSearchConfigPath } from "./utils.ts";
+import { parseConfigJson } from "./config-json.ts";
 
 const CONFIG_PATH = getWebSearchConfigPath();
 
@@ -31,6 +32,8 @@ const NOISE_DIRS = new Set([
 
 const MAX_INLINE_FILE_CHARS = 100_000;
 const MAX_TREE_ENTRIES = 200;
+// A UTF-16 code unit takes at most 3 UTF-8 bytes, so a file longer than this prefix decodes to more than MAX_INLINE_FILE_CHARS.
+const MAX_README_BYTES = MAX_INLINE_FILE_CHARS * 3 + 3;
 const CLONE_RUNTIME_OWNER_FILENAME = ".owner.json";
 const CLONE_RUNTIME_OWNER_VERSION = 1;
 const MAX_CLONE_RUNTIME_OWNER_BYTES = 1024;
@@ -123,13 +126,7 @@ function loadGitHubConfig(): GitHubCloneConfig {
 	}
 
 	const rawText = readFileSync(CONFIG_PATH, "utf-8");
-	let raw: { githubClone?: { enabled?: unknown; maxRepoSizeMB?: unknown; cloneTimeoutSeconds?: unknown; clonePath?: unknown } };
-	try {
-		raw = JSON.parse(rawText) as { githubClone?: { enabled?: unknown; maxRepoSizeMB?: unknown; cloneTimeoutSeconds?: unknown; clonePath?: unknown } };
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const raw = parseConfigJson(rawText, CONFIG_PATH) as { githubClone?: { enabled?: unknown; maxRepoSizeMB?: unknown; cloneTimeoutSeconds?: unknown; clonePath?: unknown } };
 
 	const gc = raw.githubClone ?? {};
 	cachedConfig = {
@@ -767,13 +764,30 @@ function buildDirListing(rootPath: string, subPath: string): string {
 	return lines.join("\n");
 }
 
+function readTextPrefix(path: string, maxBytes: number): string {
+	const fd = openSync(path, "r");
+	try {
+		const buffer = Buffer.alloc(maxBytes);
+		let length = 0;
+		while (length < maxBytes) {
+			const bytesRead = readSync(fd, buffer, length, maxBytes - length, length);
+			if (bytesRead === 0) break;
+			length += bytesRead;
+		}
+		return buffer.subarray(0, length).toString("utf-8");
+	} finally {
+		closeSync(fd);
+	}
+}
+
 function readReadme(localPath: string): string | null {
 	const candidates = ["README.md", "readme.md", "README", "README.txt", "README.rst"];
 	for (const name of candidates) {
-		const readmePath = join(localPath, name);
-		if (existsSync(readmePath)) {
+		const readmePath = resolveWithinRepo(localPath, name);
+		if (readmePath && existsSync(readmePath)) {
 			try {
-				const content = readFileSync(readmePath, "utf-8");
+				if (!statSync(readmePath).isFile()) continue;
+				const content = readTextPrefix(readmePath, MAX_README_BYTES);
 				return content.length > MAX_INLINE_FILE_CHARS ? `${content.slice(0, MAX_INLINE_FILE_CHARS)}\n\n[README truncated at 100K chars. Full file: ${readmePath}]` : content;
 			} catch {
 				continue;
@@ -783,7 +797,7 @@ function readReadme(localPath: string): string | null {
 	return null;
 }
 
-function generateContent(localPath: string, info: GitHubUrlInfo): string {
+export function generateContent(localPath: string, info: GitHubUrlInfo): string {
 	const lines: string[] = [];
 	lines.push(`Repository cloned to: ${localPath}`);
 	lines.push("");

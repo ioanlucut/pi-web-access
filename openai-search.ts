@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { awaitWithAbort } from "./abortable.ts";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomain } from "./domain-filter-normalization.ts";
+import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import type { SearchOptions, SearchResponse, SearchResult } from "./perplexity.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
 import { fetchWithCredentialRedirects, getWebSearchConfigPath } from "./utils.ts";
@@ -137,13 +140,8 @@ function loadConfig(): WebSearchConfig {
 	}
 
 	const raw = readFileSync(CONFIG_PATH, "utf-8");
-	try {
-		cachedConfig = JSON.parse(raw) as WebSearchConfig;
-		return cachedConfig;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	cachedConfig = parseConfigJson(raw, CONFIG_PATH) as WebSearchConfig;
+	return cachedConfig;
 }
 
 function normalizeDomainFilters(domainFilter: string[] | undefined): NormalizedDomainFilters | null {
@@ -290,7 +288,7 @@ function applyOpenCodeDestinationHeaders(headers: HeadersInit, requestUrl: strin
 	return requestHeaders;
 }
 
-async function resolvePiAuth(ctx: ExtensionContext, responsesUrl: string, providers: readonly string[], modelOverride?: string, hasExplicitResponsesUrl = false, useProviderBaseUrl = false): Promise<OpenAIAuth | undefined> {
+async function resolvePiAuth(ctx: ExtensionContext, responsesUrl: string, providers: readonly string[], modelOverride?: string, hasExplicitResponsesUrl = false, useProviderBaseUrl = false, signal?: AbortSignal): Promise<OpenAIAuth | undefined> {
 	let models: ReturnType<typeof ctx.modelRegistry.getAll>;
 	let invalidProviderUrlError: CustomOpenAIBaseUrlError | undefined;
 	try {
@@ -303,8 +301,9 @@ async function resolvePiAuth(ctx: ExtensionContext, responsesUrl: string, provid
 		if (!preferred) continue;
 		let resolved: Awaited<ReturnType<typeof ctx.modelRegistry.getApiKeyAndHeaders>>;
 		try {
-			resolved = await ctx.modelRegistry.getApiKeyAndHeaders(preferred);
-		} catch {
+			resolved = await awaitWithAbort(ctx.modelRegistry.getApiKeyAndHeaders(preferred), signal);
+		} catch (err) {
+			if (signal?.aborted) throw err;
 			continue;
 		}
 		if (!resolved.ok || !resolved.apiKey) continue;
@@ -349,7 +348,7 @@ export async function resolveOpenAIAuth(ctx?: ExtensionContext, signal?: AbortSi
 	const modelOverride = model ?? resolveConfiguredSearchModel(config.openaiSearchModel);
 	const providers = resolveConfiguredSearchProviders(config.openaiSearchProviders);
 	if (ctx) {
-		const auth = await resolvePiAuth(ctx, responsesUrl, providers, modelOverride, config.openaiResponsesUrl !== undefined, useProviderBaseUrl);
+		const auth = await resolvePiAuth(ctx, responsesUrl, providers, modelOverride, config.openaiResponsesUrl !== undefined, useProviderBaseUrl, signal);
 		if (auth) return auth;
 	}
 	if (useProviderBaseUrl) {
@@ -397,11 +396,10 @@ async function resolveCurrentModelAuth(ctx: ExtensionContext, signal?: AbortSign
 	if (!model || !isCurrentModelHostedSearchEligible(ctx)) {
 		throw new Error("Current model is not eligible for OpenAI or Azure hosted web search");
 	}
-	const resolved = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-	if (signal?.aborted) signal.throwIfAborted();
+	const resolved = await awaitWithAbort(ctx.modelRegistry.getApiKeyAndHeaders(model), signal);
 	if (!resolved.ok) throw new Error(`OpenAI current model authentication failed: ${resolved.error}`);
 	if (!resolved.apiKey) throw new Error("OpenAI current model authentication failed: API key unavailable");
-	// Resolve the destination together with credentials; auth may override baseUrl.
+	// Auth can override the model's base URL; the credential goes only to the endpoint it resolved.
 	const target = resolveCurrentModelSearchTarget({ ...model, baseUrl: resolved.baseUrl ?? model.baseUrl });
 	return {
 		provider: "openai",
@@ -616,10 +614,7 @@ function extractSearchResults(output: unknown[], numResults: number | undefined)
 		}
 	}
 
-	if (typeof numResults === "number" && Number.isFinite(numResults) && numResults > 0) {
-		return results.slice(0, Math.min(Math.floor(numResults), 20));
-	}
-	return results;
+	return results.slice(0, normalizeSearchResultCount(numResults));
 }
 
 function extractAnswer(output: unknown[]): string {
@@ -815,7 +810,7 @@ async function runOpenAISearch(
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		const redactedMessage = redactCredential(message, auth.apiKey);
-		if (redactedMessage.toLowerCase().includes("abort")) {
+		if (options.signal?.aborted) {
 			activityMonitor.logComplete(activityId, 0);
 		} else {
 			activityMonitor.logError(activityId, redactedMessage);

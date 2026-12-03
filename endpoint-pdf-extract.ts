@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fetchRemoteUrl, loadSsrfConfig, type Lookup } from "./ssrf-protection.ts";
 import { getWebSearchConfigPath, isLoopbackHostname } from "./utils.ts";
@@ -23,13 +24,7 @@ export interface EndpointPDFExtractResult {
 
 function pdfSection(): Record<string, unknown> {
 	if (!existsSync(CONFIG_PATH)) return {};
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const parsed = parseConfigJson(readFileSync(CONFIG_PATH, "utf-8"), CONFIG_PATH);
 	const pdf = (parsed as { pdf?: unknown } | null)?.pdf;
 	return pdf && typeof pdf === "object" ? (pdf as Record<string, unknown>) : {};
 }

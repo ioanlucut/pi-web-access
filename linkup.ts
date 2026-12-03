@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { activityMonitor } from "./activity.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
 import { normalizeDomain } from "./domain-filter-normalization.ts";
@@ -34,7 +35,7 @@ function loadConfig(): LinkupConfig {
 	if (!existsSync(CONFIG_PATH)) return cachedConfig = {};
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+		parsed = parseConfigJson(readFileSync(CONFIG_PATH, "utf-8"), CONFIG_PATH);
 	} catch {
 		// JSON parse errors can quote credentials from the config file.
 		throw new Error(`Failed to parse ${CONFIG_PATH}: expected valid JSON`);

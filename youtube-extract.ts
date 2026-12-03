@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { parseConfigJson } from "./config-json.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { activityMonitor } from "./activity.ts";
 import { canAttachImages } from "./feature-config.ts";
@@ -62,13 +63,7 @@ function loadYouTubeConfig(): YouTubeConfig {
 	}
 
 	const rawText = readFileSync(CONFIG_PATH, "utf-8");
-	let raw: { youtube?: { enabled?: boolean; preferredModel?: string } };
-	try {
-		raw = JSON.parse(rawText) as { youtube?: { enabled?: boolean; preferredModel?: string } };
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const raw = parseConfigJson(rawText, CONFIG_PATH) as { youtube?: { enabled?: boolean; preferredModel?: string } };
 
 	const yt = raw.youtube ?? {};
 	cachedConfig = {

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type TurndownService from "turndown";
 import pLimit from "p-limit";
+import { parseConfigJson } from "./config-json.ts";
 import { activityMonitor } from "./activity.ts";
 import { extractRSCContent } from "./rsc-extract.ts";
 import { extractPDFToMarkdown, isPDF, loadPDFConfig } from "./pdf-extract.ts";
@@ -41,13 +42,7 @@ const WEB_SEARCH_CONFIG_PATH = getWebSearchConfigPath();
 function loadFetchTimeoutMs(): number {
 	if (!existsSync(WEB_SEARCH_CONFIG_PATH)) return DEFAULT_TIMEOUT_MS;
 
-	let raw: unknown;
-	try {
-		raw = JSON.parse(readFileSync(WEB_SEARCH_CONFIG_PATH, "utf-8"));
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: ${message}`);
-	}
+	const raw = parseConfigJson(readFileSync(WEB_SEARCH_CONFIG_PATH, "utf-8"), WEB_SEARCH_CONFIG_PATH);
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		throw new Error(`Invalid config in ${WEB_SEARCH_CONFIG_PATH}: expected a JSON object`);
 	}
@@ -136,14 +131,6 @@ function isConfigParseError(err: unknown): boolean {
 	return errorMessage(err).startsWith("Failed to parse ");
 }
 
-function isAbortError(err: unknown): boolean {
-	return errorMessage(err).toLowerCase().includes("abort");
-}
-
-function isAbortException(err: unknown): boolean {
-	return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError");
-}
-
 function isRedirectPolicyError(message: string): boolean {
 	return message.startsWith("Authenticated fetch refused cross-origin redirect") ||
 		message.startsWith("Refused cross-origin redirect by fetch_content redirect policy") ||
@@ -185,50 +172,29 @@ async function resolveAuthCookieHeader(url: string | URL, profile: AuthFetchProf
 	throw new Error(`Authenticated fetch profile ${profile.name} could not build a cookie header`);
 }
 
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-
 async function fetchAuthenticatedRemoteUrl(
 	url: string,
 	init: RequestInit,
 	validationOptions: { ssrf: SsrfConfig; domainPolicy: DomainPolicy; lookup?: Lookup; proxy?: string; redirects?: RedirectPolicy },
 	profile: AuthFetchProfile,
 ): Promise<Response> {
-	let current = await validateRemoteUrl(url, {
+	const withCookie = async (target: string | URL, requestInit: RequestInit): Promise<RequestInit> => ({
+		...requestInit,
+		headers: { ...(requestInit.headers as Record<string, string>), cookie: await resolveAuthCookieHeader(target, profile) },
+	});
+	return fetchRemoteUrl(url, await withCookie(url, init), {
 		allowRanges: validationOptions.ssrf.allowRanges,
 		trustEnvProxy: validationOptions.ssrf.trustEnvProxy,
 		domainPolicy: validationOptions.domainPolicy,
+		redirects: validationOptions.redirects,
 		proxy: validationOptions.proxy,
 		...(validationOptions.lookup ? { lookup: validationOptions.lookup } : {}),
+		// Each hop gets the cookie scoped to its own URL, after the profile's redirect guard.
+		onRedirect: ({ from, to, init: redirectInit }) => {
+			authFetchRedirectGuard(profile, from, to);
+			return withCookie(to, redirectInit);
+		},
 	});
-	const originalOrigin = current.origin;
-	let requestInit = init;
-	for (let redirects = 0; redirects <= 5; redirects++) {
-		const cookieHeader = await resolveAuthCookieHeader(current, profile);
-		const headers = { ...(requestInit.headers as Record<string, string>), cookie: cookieHeader };
-		const response = await fetch(current, { ...requestInit, headers, redirect: "manual" });
-		if (!REDIRECT_STATUSES.has(response.status)) return response;
-		const location = response.headers.get("location");
-		if (!location) return response;
-		if (redirects === 5) throw new Error(`Too many redirects fetching ${current.toString()}`);
-		const from = current;
-		const next = new URL(location, current);
-		if (validationOptions.redirects === "same-origin" && next.origin !== originalOrigin) {
-			throw new Error(`Refused cross-origin redirect by fetch_content redirect policy: ${originalOrigin} -> ${next.origin}`);
-		}
-		current = await validateRemoteUrl(next, {
-			allowRanges: validationOptions.ssrf.allowRanges,
-			trustEnvProxy: validationOptions.ssrf.trustEnvProxy,
-			domainPolicy: validationOptions.domainPolicy,
-			proxy: validationOptions.proxy,
-			...(validationOptions.lookup ? { lookup: validationOptions.lookup } : {}),
-		});
-		authFetchRedirectGuard(profile, from, current);
-		if (response.status === 303 || ((response.status === 301 || response.status === 302) && requestInit.method?.toUpperCase() === "POST")) {
-			const { body: _body, ...nextInit } = requestInit;
-			requestInit = { ...nextInit, method: "GET" };
-		}
-	}
-	throw new Error(`Too many redirects fetching ${current.toString()}`);
 }
 
 function loadFetchRouting(): FetchRouting {
@@ -236,17 +202,11 @@ function loadFetchRouting(): FetchRouting {
 		return { providers: DEFAULT_FETCH_PROVIDER_ORDER, allowRemoteHostedProviders: false };
 	}
 
-	let raw: Record<string, unknown>;
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(WEB_SEARCH_CONFIG_PATH, "utf-8"));
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			throw new Error("expected a JSON object");
-		}
-		raw = parsed as Record<string, unknown>;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: ${message}`);
+	const parsed = parseConfigJson(readFileSync(WEB_SEARCH_CONFIG_PATH, "utf-8"), WEB_SEARCH_CONFIG_PATH);
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: expected a JSON object`);
 	}
+	const raw = parsed as Record<string, unknown>;
 
 	if (!Object.hasOwn(raw, "fetchRouting")) {
 		return { providers: DEFAULT_FETCH_PROVIDER_ORDER, allowRemoteHostedProviders: false };
@@ -529,13 +489,14 @@ function buildFrameResult(
 }
 
 async function extractLocalFrames(
-	filePath: string, timestamps: number[],
+	filePath: string, timestamps: number[], signal?: AbortSignal,
 ): Promise<{ frames: VideoFrame[]; error: string | null }> {
 	const results = await Promise.all(timestamps.map(async (t) => {
-		const frame = await extractVideoFrame(filePath, t);
+		const frame = await extractVideoFrame(filePath, t, signal);
 		if ("error" in frame) return { error: frame.error };
 		return { ...frame, timestamp: formatSeconds(t) };
 	}));
+	if (signal?.aborted) return { frames: [], error: "Aborted" };
 	const frames = results.filter((f): f is VideoFrame => "data" in f);
 	const firstError = results.find((f): f is { error: string } => "error" in f);
 	return { frames, error: frames.length === 0 && firstError ? firstError.error : null };
@@ -638,13 +599,13 @@ export async function extractContent(
 			return { url, title: "", content: "", error: localVideo.error };
 		}
 		if (localVideo.status === "video") {
-			const durationResult = await getLocalVideoDuration(localVideo.info.absolutePath);
+			const durationResult = await getLocalVideoDuration(localVideo.info.absolutePath, signal);
 			if (typeof durationResult !== "number") {
 				return { url, title: "Frames", content: durationResult.error, error: durationResult.error };
 			}
 			const dur = Math.floor(durationResult);
 			const timestamps = computeRangeTimestamps(0, dur, frameCount);
-			const result = await extractLocalFrames(localVideo.info.absolutePath, timestamps);
+			const result = await extractLocalFrames(localVideo.info.absolutePath, timestamps, signal);
 			const label = `${formatSeconds(0)}-${formatSeconds(dur)}`;
 			return buildFrameResult(url, label, timestamps.length, result.frames, result.error, durationResult);
 		}
@@ -727,7 +688,7 @@ export async function extractContent(
 				const timestamps = frameCount
 					? computeRangeTimestamps(spec.start, spec.end, frameCount)
 					: computeRangeTimestamps(spec.start, spec.end);
-				const result = await extractLocalFrames(localVideo.info.absolutePath, timestamps);
+				const result = await extractLocalFrames(localVideo.info.absolutePath, timestamps, signal);
 				const label = `${formatSeconds(spec.start)}-${formatSeconds(spec.end)}`;
 				return buildFrameResult(url, label, timestamps.length, result.frames, result.error);
 			}
@@ -735,12 +696,12 @@ export async function extractContent(
 			if (frameCount) {
 				const end = spec.seconds + (frameCount - 1) * MIN_FRAME_INTERVAL;
 				const timestamps = computeRangeTimestamps(spec.seconds, end, frameCount);
-				const result = await extractLocalFrames(localVideo.info.absolutePath, timestamps);
+				const result = await extractLocalFrames(localVideo.info.absolutePath, timestamps, signal);
 				const label = `${formatSeconds(spec.seconds)}-${formatSeconds(end)}`;
 				return buildFrameResult(url, label, timestamps.length, result.frames, result.error);
 			}
 
-			const frame = await extractVideoFrame(localVideo.info.absolutePath, spec.seconds);
+			const frame = await extractVideoFrame(localVideo.info.absolutePath, spec.seconds, signal);
 			if ("error" in frame) {
 				return { url, title: `Frame at ${options.timestamp}`, content: frame.error, error: frame.error };
 			}
@@ -760,7 +721,7 @@ export async function extractContent(
 			if (signal?.aborted) return abortedResult(url);
 			return result ?? { url, title: "", content: "", error: `Video analysis requires Gemini access. Either:\n  1. Set GEMINI_API_KEY in ${WEB_SEARCH_CONFIG_PATH}\n  2. ${browserCookieAccessHint(options?.browserCookieConsent, "     ")}` };
 		} catch (err) {
-			if (isAbortError(err)) return abortedResult(url);
+			if (signal?.aborted) return abortedResult(url);
 			return { url, title: "", content: "", error: errorMessage(err) };
 		}
 	}
@@ -777,7 +738,7 @@ export async function extractContent(
 		if (signal?.aborted) return abortedResult(url);
 	} catch (err) {
 		const message = errorMessage(err);
-		if (isAbortError(err)) return abortedResult(url);
+		if (signal?.aborted) return abortedResult(url);
 		if (isConfigParseError(err)) {
 			return { url, title: "", content: "", error: message };
 		}
@@ -789,7 +750,7 @@ export async function extractContent(
 		if (signal?.aborted) return abortedResult(url);
 	} catch (err) {
 		const message = errorMessage(err);
-		if (isAbortError(err)) return abortedResult(url);
+		if (signal?.aborted) return abortedResult(url);
 		if (isConfigParseError(err)) {
 			return { url, title: "", content: "", error: message };
 		}
@@ -809,7 +770,7 @@ export async function extractContent(
 			if (signal?.aborted) return abortedResult(url);
 		} catch (err) {
 			const message = errorMessage(err);
-			if (isAbortError(err)) return abortedResult(url);
+			if (signal?.aborted) return abortedResult(url);
 			return { url, title: "", content: "", error: message };
 		}
 		return {
@@ -918,7 +879,7 @@ export async function extractContent(
 					if (firecrawlResult) return withDeclaredLinks(firecrawlResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				firecrawlError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(firecrawlError);
 			}
@@ -937,7 +898,7 @@ export async function extractContent(
 					if (crawl4aiResult) return withDeclaredLinks(crawl4aiResult);
 				}
 			} catch (err) {
-				if (signal?.aborted || isAbortException(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				crawl4aiError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(crawl4aiError);
 			}
@@ -957,7 +918,7 @@ export async function extractContent(
 					if (tinyfishResult) return withDeclaredLinks(tinyfishResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				tinyfishError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(tinyfishError);
 			}
@@ -971,7 +932,7 @@ export async function extractContent(
 					if (queritResult) return withDeclaredLinks(queritResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				queritError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(queritError);
 			}
@@ -985,7 +946,7 @@ export async function extractContent(
 					if (tabstackResult) return withDeclaredLinks(tabstackResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				tabstackError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(tabstackError);
 			}
@@ -1004,7 +965,7 @@ export async function extractContent(
 					if (kagiResult) return withDeclaredLinks(kagiResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				kagiError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(kagiError);
 			}
@@ -1023,7 +984,7 @@ export async function extractContent(
 					if (ollamaResult) return withDeclaredLinks(ollamaResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				ollamaError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(ollamaError);
 			}
@@ -1037,7 +998,7 @@ export async function extractContent(
 					if (parallelResult) return withDeclaredLinks(parallelResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				parallelError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(parallelError);
 			}
@@ -1049,7 +1010,7 @@ export async function extractContent(
 				const parallelMcpResult = await extractWithParallelMcp(url, signal, options);
 				if (parallelMcpResult) return withDeclaredLinks(parallelMcpResult);
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				parallelMcpError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(parallelMcpError);
 			}
@@ -1068,7 +1029,7 @@ export async function extractContent(
 					if (brightdataResult) return withDeclaredLinks(brightdataResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				brightdataError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(brightdataError);
 			}
@@ -1081,7 +1042,7 @@ export async function extractContent(
 				geminiResult = await extractWithUrlContext(url, signal)
 					?? await extractWithGeminiWeb(url, signal);
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				if (err instanceof CredentialResolutionError || isConfigParseError(err)) {
 					return parseErrorResult(errorMessage(err));
 				}
@@ -1099,7 +1060,7 @@ export async function extractContent(
 					if (deepseekResult) return withDeclaredLinks(deepseekResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				deepseekError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(deepseekError);
 			}
@@ -1116,7 +1077,7 @@ export async function extractContent(
 					if (exaResult) return withDeclaredLinks(exaResult);
 				}
 			} catch (err) {
-				if (isAbortError(err)) return abortedResult(url);
+				if (signal?.aborted) return abortedResult(url);
 				exaError = errorMessage(err);
 				if (isConfigParseError(err)) return parseErrorResult(exaError);
 			}
@@ -1526,7 +1487,7 @@ async function extractViaHttp(
 			// recoverable empty response, marked incomplete with its status and error.
 			const normal = await extractViaHttp(url, Math.max(1, timeoutMs - (Date.now() - startedAt)), signal, options, false);
 			if (signal?.aborted || isNonRecoverableHttpError(normal.error) ||
-				normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) return normal;
+				normal.status === 404 || normal.status === 410) return normal;
 			const normalHasBody = normal.content.trim() !== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
 			if (normalHasBody || !markdown.content.trim()) return normal;
 			return {

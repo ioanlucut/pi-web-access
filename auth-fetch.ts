@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { parseBrowserCookiePreset, type BrowserCookiePreset } from "./gemini-web-config.ts";
+import { parseConfigJson } from "./config-json.ts";
 import { getWebSearchConfigPath } from "./utils.ts";
 
 const WEB_SEARCH_CONFIG_PATH = getWebSearchConfigPath();
@@ -63,15 +64,11 @@ export function authFetchRedirectGuard(profile: AuthFetchProfile, from: URL, to:
 function loadAuthFetchProfiles(): AuthFetchProfile[] {
 	if (!existsSync(WEB_SEARCH_CONFIG_PATH)) return [];
 	const raw = readFileSync(WEB_SEARCH_CONFIG_PATH, "utf-8");
-	let parsed: AuthFetchConfigRoot;
-	try {
-		const value: unknown = JSON.parse(raw);
-		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected a JSON object");
-		parsed = value as AuthFetchConfigRoot;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: ${message}`);
+	const value = parseConfigJson(raw, WEB_SEARCH_CONFIG_PATH);
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: expected a JSON object`);
 	}
+	const parsed = value as AuthFetchConfigRoot;
 	if (parsed.authFetch === undefined || parsed.authFetch === null) return [];
 	if (typeof parsed.authFetch !== "object" || Array.isArray(parsed.authFetch)) {
 		throw new Error(`authFetch in ${WEB_SEARCH_CONFIG_PATH} must be an object`);

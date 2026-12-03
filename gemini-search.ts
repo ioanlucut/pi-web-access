@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { parseConfigJson } from "./config-json.ts";
 import { awaitWithAbort } from "./abortable.ts";
 import { activityMonitor } from "./activity.ts";
 import { CredentialResolutionError } from "./credential-source.ts";
@@ -50,8 +51,10 @@ import { isDeepSeekAvailable, searchWithDeepSeek } from "./deepseek.ts";
 import { isKimiSearchAvailable, searchWithKimi } from "./kimi-search.ts";
 import { isMistralAvailable, searchWithMistral } from "./mistral-search.ts";
 import { isCustomSearchProviderAvailable, parseCustomSearchProviders, searchWithCustomProvider, type CustomSearchProviderConfig } from "./custom-search.ts";
+import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import { getWebSearchConfigPath } from "./utils.ts";
 import { getRetrievalOnlyPolicy, isModelSearchProvider, retrievalOnlyError, retrievalOnlyExhaustedError } from "./retrieval-only.ts";
+import { validateRemoteUrl } from "./ssrf-protection.ts";
 
 export const RESOLVED_SEARCH_PROVIDERS = ["openai", "brave", "parallel", "parallel-mcp", "tinyfish", "searchinfinity", "querit", "tavily", "you", "firecrawl", "jina", "searxng", "degoog", "duckduckgo", "perplexity", "gemini", "kimi", "exa", "kagi", "ollama", "anysearch", "xai", "mistral", "valyu", "bocha", "baizhi", "zai", "keenable", "ceramic", "deepseek", "linkup", "ninerouter", "cloudflare", "tabstack"] as const;
 // Former built-in providers. Naming one fails with a pointer to its custom-provider recipe
@@ -155,17 +158,11 @@ function getSearchConfig(): SearchConfig {
 	}
 
 	const rawText = readFileSync(CONFIG_PATH, "utf-8");
-	let raw: Record<string, unknown>;
-	try {
-		const parsed: unknown = JSON.parse(rawText);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			throw new Error("expected a JSON object");
-		}
-		raw = parsed as Record<string, unknown>;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
+	const parsed = parseConfigJson(rawText, CONFIG_PATH);
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error(`Failed to parse ${CONFIG_PATH}: expected a JSON object`);
 	}
+	const raw = parsed as Record<string, unknown>;
 
 	const searchModel = normalizeSearchModel(raw.searchModel);
 	const customProviders = parseCustomSearchProviders(raw.customSearchProviders, RESOLVED_SEARCH_PROVIDERS, CONFIG_PATH);
@@ -427,12 +424,13 @@ function errorMessage(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
 }
 
-function isAbortError(err: unknown): boolean {
+/** An abort the caller did not ask for, such as a provider request or body-decoding deadline. */
+function isProviderDeadline(err: unknown): boolean {
 	// A provider's own AbortSignal.timeout rejects with "The operation was aborted
 	// due to timeout" (often re-wrapped into a plain Error), which is a network
 	// failure to fall back from, not a user cancel.
 	const message = errorMessage(err).toLowerCase();
-	return message.includes("abort") && !message.includes("aborted due to timeout");
+	return (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) || message.includes("abort");
 }
 
 type TakeAutoResult = (result: SearchResponse | null, provider: ResolvedSearchProvider) => AttributedSearchResponse | null;
@@ -444,7 +442,7 @@ async function tryOpenAIInAuto(query: string, options: FullSearchOptions, fallba
 			return take(result, "openai");
 		}
 	} catch (err) {
-		if (isAbortError(err)) throw err;
+		if (options.signal?.aborted) throw err;
 		fallbackErrors.push(`OpenAI: ${errorMessage(err)}`);
 	}
 	return null;
@@ -467,7 +465,7 @@ async function searchWithGemini(
 		const apiResult = await searchWithGeminiApi(query, options);
 		if (apiResult) return apiResult;
 	} catch (err) {
-		if (err instanceof CredentialResolutionError || isAbortError(err)) throw err;
+		if (err instanceof CredentialResolutionError || options.signal?.aborted) throw err;
 		errors.push(`Gemini API: ${errorMessage(err)}`);
 	}
 
@@ -477,7 +475,7 @@ async function searchWithGemini(
 		const diagnostic = getGeminiWebAvailabilityDiagnostic();
 		if (diagnostic) errors.push(`Gemini Web: ${diagnostic}`);
 	} catch (err) {
-		if (isAbortError(err)) throw err;
+		if (options.signal?.aborted) throw err;
 		errors.push(`Gemini Web: ${errorMessage(err)}`);
 	}
 
@@ -494,7 +492,7 @@ function providerErrorStatus(message: string): number | undefined {
 	return Number(match[1]);
 }
 
-function classifyProviderError(provider: ResolvedSearchProvider, err: unknown): SearchProviderError {
+function classifyProviderError(provider: ResolvedSearchProvider, err: unknown, signal: AbortSignal | undefined): SearchProviderError {
 	if (err instanceof SearchProviderError) return err;
 	const message = errorMessage(err);
 	const lower = message.toLowerCase();
@@ -511,14 +509,17 @@ function classifyProviderError(provider: ResolvedSearchProvider, err: unknown): 
 	const text = openAIStreamError ? lower.replace(/_/g, " ") : lower;
 	let kind: SearchProviderErrorKind = "unknown";
 	const mentionsUnsupportedWebSearch = /(?:web[_ -]?search|web[_ -]?search_preview|(?:the )?tool)\b.*\b(?:unsupported|not supported|does not support|doesn't support|unknown|unrecognized|unavailable|not found)|\b(?:unsupported|not supported|does not support|doesn't support|unknown|unrecognized|unavailable|not found)\b.*\b(?:web[_ -]?search|web[_ -]?search_preview|(?:the )?tool)/i.test(lower);
-	if (err instanceof CredentialResolutionError || /(?:api )?key (?:not found|missing)|credential resolution/.test(lower)) {
-		kind = "credential";
-	} else if (isAbortError(err)) {
+	// Only the caller's own signal means cancellation; any other abort is a provider deadline.
+	if (signal?.aborted) {
 		kind = "aborted";
+	} else if (err instanceof CredentialResolutionError || /(?:api )?key (?:not found|missing)|credential resolution/.test(lower)) {
+		kind = "credential";
 	} else if (lower.includes("aborted due to timeout")) {
 		// Before the response-format checks: providers wrap a body-read timeout as
 		// "invalid JSON: The operation was aborted due to timeout".
 		kind = "network";
+	} else if (isProviderDeadline(err)) {
+		kind = "transient";
 	} else if (err instanceof OpenAIAlphaSearchUnsupportedError) {
 		kind = "unsupported";
 	} else if (provider === "xai" && status === 403 && /spending[- ]limit|(?:no|out of) credits?|insufficient quota|quota (?:exceeded|exhausted)|credits? (?:exhausted|depleted|used up)/.test(lower)) {
@@ -608,7 +609,7 @@ async function searchWithResolvedProvider(
 			result = await searchWithGemini(query, options, true);
 		} catch (err) {
 			// A failing API route (429, 500) can still be rescued by Gemini Web; these can't.
-			if (options.model !== undefined || err instanceof CredentialResolutionError || isAbortError(err)) throw err;
+			if (options.model !== undefined || err instanceof CredentialResolutionError || options.signal?.aborted) throw err;
 			failure = err;
 		}
 		if (!result && askBrowserCookies && await requestBrowserCookieAccess(options.browserCookieConsent, options.signal)) {
@@ -751,7 +752,7 @@ async function searchWithProviders(
 	for (let index = 0; index < settled.length; index++) {
 		const outcome = settled[index];
 		if (outcome.status === "fulfilled") {
-			successes.push(outcome.value);
+			successes.push(capSearchResponse(outcome.value, options.numResults));
 		} else {
 			failures.push({ provider: providers[index], error: errorMessage(outcome.reason) });
 		}
@@ -761,7 +762,7 @@ async function searchWithProviders(
 		const failureMessage = `${label} search failed:\n  - ${failures.map(({ provider, error }) => `${providerLabel(provider)}: ${error}`).join("\n  - ")}`;
 		// Routing continues only when every array failure is a kind it would itself fall back on.
 		if (!routing || !settled.every((outcome, index) => outcome.status === "rejected" &&
-			routing.fallbackOn.includes(classifyProviderError(providers[index], outcome.reason).kind as SearchRoutingConfig["fallbackOn"][number]))) {
+			routing.fallbackOn.includes(classifyProviderError(providers[index], outcome.reason, options.signal).kind as SearchRoutingConfig["fallbackOn"][number]))) {
 			throw new Error(failureMessage);
 		}
 		const untried = routing.providers.filter((provider) => !providers.includes(provider));
@@ -769,7 +770,7 @@ async function searchWithProviders(
 			if (untried.length === 0) throw new Error("Configured search routing has no untried providers");
 			return await searchWithConfiguredRouting(query, options, { ...routing, providers: untried });
 		} catch (err) {
-			if (isAbortError(err)) throw err;
+			if (options.signal?.aborted) throw err;
 			throw new Error(`${failureMessage}\n${errorMessage(err)}`);
 		}
 	}
@@ -879,7 +880,7 @@ async function searchWithConfiguredRouting(
 				diagnostics.push(`${provider}: routing timeout after ${routing.timeoutMs}ms`);
 				break;
 			}
-			const classified = classifyProviderError(provider, err);
+			const classified = classifyProviderError(provider, err, options.signal);
 			diagnostics.push(`${provider} [${classified.kind}]: ${errorMessage(err)}`);
 			if (!routing.fallbackOn.includes(classified.kind as SearchRoutingConfig["fallbackOn"][number])) {
 				throw classified;
@@ -891,7 +892,22 @@ async function searchWithConfiguredRouting(
 	throw new Error(`Configured search routing exhausted:\n  - ${diagnostics.join("\n  - ")}`);
 }
 
+/** Applies the requested or default result count whether or not the upstream honoured it. */
+function capSearchResponse<T extends SearchResponse>(response: T, numResults: number | undefined): T {
+	const { inlineContent, ...rest } = response;
+	const results = response.results.slice(0, normalizeSearchResultCount(numResults));
+	const retainedUrls = new Set(results.map(({ url }) => url));
+	const retainedInline = inlineContent?.filter(({ url }) => retainedUrls.has(url));
+	return { ...rest, results, ...(retainedInline?.length ? { inlineContent: retainedInline } : {}) } as T;
+}
+
 export async function search(query: string, options: FullSearchOptions = {}): Promise<AttributedSearchResponse> {
+	const response = await searchUncapped(query, options);
+	// A multi-provider response is already capped per provider in searchWithProviders.
+	return response.provider === "all" ? response : capSearchResponse(response, options.numResults);
+}
+
+async function searchUncapped(query: string, options: FullSearchOptions): Promise<AttributedSearchResponse> {
 	const config = getSearchConfig();
 	const provider = options.provider === undefined || options.provider === "auto"
 		? config.searchProvider
@@ -925,7 +941,7 @@ export async function search(query: string, options: FullSearchOptions = {}): Pr
 		try {
 			return take(await searchWithResolvedProvider(provider, query, options), provider);
 		} catch (err) {
-			if (isAbortError(err)) throw err;
+			if (options.signal?.aborted) throw err;
 			fallbackErrors.push(`${providerLabel(provider)}: ${errorMessage(err)}`);
 			return null;
 		}
@@ -946,7 +962,7 @@ export async function search(query: string, options: FullSearchOptions = {}): Pr
 			const response = take(await searchWithExa(query, options), "exa");
 			if (response) return response;
 		} catch (err) {
-			if (err instanceof CredentialResolutionError || isAbortError(err)) throw err;
+			if (err instanceof CredentialResolutionError || options.signal?.aborted) throw err;
 			fallbackErrors.push(`Exa: ${errorMessage(err)}`);
 		}
 	}
@@ -965,7 +981,7 @@ export async function search(query: string, options: FullSearchOptions = {}): Pr
 		const response = take(await searchWithGemini(query, options, false), "gemini");
 		if (response) return response;
 	} catch (err) {
-		if (isAbortError(err)) throw err;
+		if (options.signal?.aborted) throw err;
 		fallbackErrors.push(`Gemini: ${errorMessage(err)}`);
 	}
 
@@ -1032,7 +1048,7 @@ async function searchWithGeminiApi(query: string, options: SearchOptions = {}): 
 		return { answer, results };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		if (message.toLowerCase().includes("abort")) {
+		if (options.signal?.aborted) {
 			activityMonitor.logComplete(activityId, 0);
 		} else {
 			activityMonitor.logError(activityId, message);
@@ -1060,7 +1076,7 @@ async function searchWithGeminiWeb(query: string, options: SearchOptions = {}): 
 		return { answer: text, results };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		if (message.toLowerCase().includes("abort")) {
+		if (options.signal?.aborted) {
 			activityMonitor.logComplete(activityId, 0);
 		} else {
 			activityMonitor.logError(activityId, message);
@@ -1117,10 +1133,8 @@ async function resolveGroundingChunks(
 		const title = chunk.web.title || "";
 		let url = chunk.web.uri || "";
 
-		if (url.includes("vertexaisearch.cloud.google.com/grounding-api-redirect")) {
-			const resolved = await resolveRedirect(url, signal);
-			if (resolved) url = resolved;
-		}
+		const resolved = await resolveRedirect(url, signal);
+		if (resolved) url = resolved;
 
 		if (url) results.push({ title, url, snippet: "" });
 	}
@@ -1129,7 +1143,13 @@ async function resolveGroundingChunks(
 
 async function resolveRedirect(proxyUrl: string, signal?: AbortSignal): Promise<string | null> {
 	try {
-		const res = await fetch(proxyUrl, {
+		const url = new URL(proxyUrl);
+		if (url.origin !== "https://vertexaisearch.cloud.google.com" || url.username || url.password ||
+			(url.pathname !== "/grounding-api-redirect" && !url.pathname.startsWith("/grounding-api-redirect/"))) return null;
+		if (signal?.aborted) return null;
+		await validateRemoteUrl(url);
+		if (signal?.aborted) return null;
+		const res = await fetch(url, {
 			method: "HEAD",
 			redirect: "manual",
 			signal: AbortSignal.any([

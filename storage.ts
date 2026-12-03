@@ -14,6 +14,8 @@ const CACHE_TMP_PATTERN = /^[A-Za-z0-9_-]+\.json\.\d+\.\d+(?:\.[a-f0-9]{32})?\.t
 const CACHE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const MAX_METADATA_TEXT = 8192;
 const DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
+/** In-memory ceiling for live results across all sessions; the oldest go first, the newest stays (as metadata when it alone is too large). */
+export const LIVE_RESULT_LIMITS = { maxEntries: 512, maxBytes: 64 * 1024 * 1024 };
 const O_DIRECTORY = process.platform === "win32" ? 0 : (constants.O_DIRECTORY ?? 0);
 const O_NOFOLLOW = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
 
@@ -68,8 +70,59 @@ export interface StoredSearchData {
 }
 
 const storedResults = new Map<string, StoredSearchData>();
+/** Serialized size of each live result, so the memory ceiling needs no rescans. */
+const liveSizes = new Map<string, number>();
+let liveBytes = 0;
 /** How many live sessions hold each result. Sessions forked from one history hold the same ids. */
 const resultHolders = new Map<string, number>();
+
+function dropLive(id: string): boolean {
+	liveBytes -= liveSizes.get(id) ?? 0;
+	liveSizes.delete(id);
+	return storedResults.delete(id);
+}
+
+function clearLive(): void {
+	storedResults.clear();
+	liveSizes.clear();
+	liveBytes = 0;
+}
+
+// Replacing a live id keeps its place, so callers may replace entries while iterating; eviction
+// order follows first store.
+function setLive(id: string, data: StoredSearchData): void {
+	const size = Buffer.byteLength(JSON.stringify(data));
+	if (size > LIVE_RESULT_LIMITS.maxBytes) {
+		// One result above the whole ceiling keeps only its metadata, so it evicts nothing else.
+		dropLive(id);
+		const reduced = tooLargeData(data);
+		if (reduced) setLive(id, reduced);
+		return;
+	}
+	liveBytes += size - (liveSizes.get(id) ?? 0);
+	storedResults.set(id, data);
+	liveSizes.set(id, size);
+	// Eviction drops memory only: holders and fetch cache files stay, so a later restore reads them back.
+	for (const oldest of storedResults.keys()) {
+		if (storedResults.size <= LIVE_RESULT_LIMITS.maxEntries && liveBytes <= LIVE_RESULT_LIMITS.maxBytes) break;
+		if (oldest !== id) dropLive(oldest);
+	}
+}
+
+const TOO_LARGE = "Result was too large to keep in memory";
+
+/** The metadata of a result, with each body reported unavailable; null when nothing small is left to keep. */
+function tooLargeData(data: StoredSearchData): StoredSearchData | null {
+	if (data.type === "fetch" && data.urls?.some((url) => url.content)) return unavailableFetchData(data, TOO_LARGE);
+	if (data.type === "search" && data.queries?.some((query) => query.error !== TOO_LARGE)) {
+		return { ...data, queries: data.queries.map((query) => ({ query: truncateMetadataText(query.query), answer: "", results: [], error: TOO_LARGE })) };
+	}
+	return null;
+}
+
+function isExpired(data: StoredSearchData, now: number): boolean {
+	return now - data.timestamp >= CACHE_TTL_MS;
+}
 
 export function generateId(): string {
 	return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -403,7 +456,7 @@ function readCachedFetchData(data: StoredSearchData): StoredSearchData {
 function pruneExpiredFetchedResults(now: number): void {
 	for (const [id, data] of storedResults) {
 		if (data.type === "fetch" && now - data.timestamp >= CACHE_TTL_MS) {
-			storedResults.set(id, unavailableFetchData(data, "Cached fetched content is missing or expired"));
+			setLive(id, unavailableFetchData(data, "Cached fetched content is missing or expired"));
 		}
 	}
 }
@@ -415,7 +468,7 @@ export function pruneExpiredFetchCache(now = Date.now(), requestedLimits?: Parti
 }
 
 export function storeResult(id: string, data: StoredSearchData): void {
-	storedResults.set(id, data);
+	setLive(id, data);
 }
 
 export function storeFetchedContentResult(id: string, data: StoredSearchData & { type: "fetch"; urls: ExtractedContent[] }): StoredSearchData {
@@ -428,23 +481,29 @@ export function storeFetchedContentResult(id: string, data: StoredSearchData & {
 		cacheError = `Failed to write fetched content cache: ${err instanceof Error ? err.message : String(err)}`;
 	}
 	const sessionData = createFetchSessionData(data, ref, cacheError);
-	// Content written to the disk cache is read back from there, so memory stays within the cache's limits.
-	// Only a failed write keeps it in memory, where it has nowhere else to live.
-	storedResults.set(id, ref ? sessionData : { ...data, fetchCacheError: cacheError });
+	// With a cache file, memory keeps only metadata and reads the body back from disk, so a body
+	// whose file was evicted is gone. Without one, memory holds the only copy, under the live limits.
+	setLive(id, ref ? sessionData : { ...data, fetchCacheError: cacheError });
 	return sessionData;
 }
 
 export function getResult(id: string): StoredSearchData | null {
 	const data = storedResults.get(id);
 	if (!data) return null;
+	if (data.type !== "fetch") {
+		if (!isExpired(data, Date.now())) return data;
+		dropLive(id);
+		return null;
+	}
 	const loaded = readCachedFetchData(data);
-	// Content read from the disk cache is not kept, so a file the cache evicted reads as missing.
-	if (loaded !== data && !data.fetchCache) storedResults.set(id, loaded);
+	// Keep an expired inline body's unavailable form; never put a body read from disk back in memory.
+	if (loaded !== data && !data.fetchCache) setLive(id, loaded);
 	return loaded;
 }
 
 export function getAllResults(): StoredSearchData[] {
-	return Array.from(storedResults.values());
+	const now = Date.now();
+	return Array.from(storedResults.values()).filter((data) => data.type === "fetch" || !isExpired(data, now));
 }
 
 export function deleteResult(id: string): boolean {
@@ -462,11 +521,11 @@ export function deleteResult(id: string): boolean {
 		} catch {}
 	}
 	resultHolders.delete(id);
-	return storedResults.delete(id);
+	return dropLive(id);
 }
 
 export function clearResults(): void {
-	storedResults.clear();
+	clearLive();
 	resultHolders.clear();
 }
 
@@ -486,7 +545,7 @@ export function releaseResults(ids: Iterable<string>): void {
 			continue;
 		}
 		resultHolders.delete(id);
-		storedResults.delete(id);
+		dropLive(id);
 	}
 }
 
@@ -514,7 +573,7 @@ function isValidStoredData(data: unknown): data is StoredSearchData {
 }
 
 export function restoreFromSession(ctx: ExtensionContext): void {
-	storedResults.clear();
+	clearLive();
 	loadSessionResults(ctx);
 }
 
@@ -538,7 +597,7 @@ export function loadSessionResults(ctx: ExtensionContext): StoredSearchData[] {
 					loaded.push(live);
 					continue;
 				}
-				storedResults.set(data.id, data);
+				setLive(data.id, data);
 				loaded.push(data);
 			}
 		}

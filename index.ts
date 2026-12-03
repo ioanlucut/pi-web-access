@@ -1,3 +1,4 @@
+import type { Usage } from "@earendil-works/pi-ai";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Text, truncateToWidth, type KeyId } from "@earendil-works/pi-tui";
 import { Type, type TOptional, type TString, type TUnsafe } from "typebox";
@@ -27,9 +28,12 @@ import {
 	buildDeterministicSummary,
 	generateSummaryDraft,
 	SUMMARY_GENERATION_DEADLINE_MS,
+	type SummaryDraft,
 	type SummaryGenerationContext,
 	type SummaryMeta,
 } from "./summary-review.ts";
+import { combineUsage, usageOf } from "./web-tool-contract.ts";
+import { terminalText } from "./terminal.ts";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
@@ -78,7 +82,6 @@ import { buildSearchErrorPlan, type SearchErrorDetails, type SearchErrorPlan } f
 import { findModelWithProviderRouting, isModelInScope, resolveHelperModelSelector } from "./summary-model-scope.ts";
 import { registerCuratorRunLifecycle, resolveWebSearchWorkflow, type WebSearchWorkflow } from "./curator-run.ts";
 import { registerWebToolActivation } from "./tool-activation.ts";
-import { showUpgradeNotice } from "./upgrade-notice.ts";
 import {
 	createWebToolCore,
 	DEFAULT_TOOL_NAMES,
@@ -164,6 +167,26 @@ const fetchContentOutputSchema = Type.Object({
 		], { description: "Extract mode only, for each fetched URL" })),
 	})),
 });
+
+/** Copy of value with terminal control sequences stripped from every string, so untrusted
+ * titles, answers, URLs, snippets, and errors cannot drive the terminal once rendered. */
+function terminalSafe<T>(value: T): T {
+	if (typeof value === "string") return terminalText(value) as T;
+	if (Array.isArray(value)) return value.map(terminalSafe) as T;
+	if (value && typeof value === "object") {
+		return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, terminalSafe(entry)])) as T;
+	}
+	return value;
+}
+
+/** terminalSafe for a tool result's text and details; image data is base64 and left as is. */
+function terminalSafeResult<T extends { content: Array<{ type: string }>; details: unknown }>(result: T): T {
+	return {
+		...result,
+		content: result.content.map(part => part.type === "text" ? terminalSafe(part) : part),
+		details: terminalSafe(result.details),
+	};
+}
 
 /** Shared collapsed/expanded renderer for an error/cancel plan produced by
  * buildSearchErrorPlan(). Used by every tool renderResult's error branch so
@@ -454,12 +477,6 @@ function resolveProvider(
 	return provider;
 }
 
-let widgetVisible = false;
-let widgetUnsubscribe: (() => void) | null = null;
-const pendingCurates = new Map<string, PendingCurate>();
-const activeCurators = new Map<string, CuratorServerHandle>();
-const glimpseWins = new Map<string, GlimpseWindow>();
-
 interface PendingCurate {
 	phase: "searching" | "curating";
 	workflow: CuratorWorkflow;
@@ -491,33 +508,20 @@ interface PendingCurate {
 	cancel: (reason?: "user" | "stale") => void;
 	browserPromise?: Promise<void>;
 	browserOpenError?: string;
+	/** Usage of the summary drafts and query rewrites this curator ran, billed to the tool result. */
+	usage?: Usage;
 }
 
-function closeCurator(callId?: string): void {
-	if (callId !== undefined) {
-		const win = glimpseWins.get(callId);
-		glimpseWins.delete(callId);
-		try { win?.close(); } catch {}
-		pendingCurates.get(callId)?.cancel("stale");
-		pendingCurates.delete(callId);
-		const curator = activeCurators.get(callId);
-		activeCurators.delete(callId);
-		try { curator?.close(); } catch {}
-		return;
+/** Runs a nested model call for a curator, adding its usage to the curator's, failures included. */
+async function withCuratorUsage<T extends { usage?: Usage }>(pc: PendingCurate, call: () => Promise<T>): Promise<Omit<T, "usage">> {
+	try {
+		const { usage, ...value } = await call();
+		pc.usage = combineUsage(pc.usage, usage);
+		return value;
+	} catch (err) {
+		pc.usage = combineUsage(pc.usage, usageOf(err));
+		throw err;
 	}
-
-	for (const win of glimpseWins.values()) {
-		try { win.close(); } catch {}
-	}
-	glimpseWins.clear();
-	for (const pc of pendingCurates.values()) {
-		try { pc.cancel("stale"); } catch {}
-	}
-	pendingCurates.clear();
-	for (const curator of activeCurators.values()) {
-		try { curator.close(); } catch {}
-	}
-	activeCurators.clear();
 }
 
 async function openInBrowser(pi: ExtensionAPI, url: string): Promise<void> {
@@ -697,8 +701,8 @@ function formatEntryLine(
 	const typeStr = entry.type === "api" ? "API" : "GET";
 	const target =
 		entry.type === "api"
-			? `"${truncateToWidth(entry.query || "", 28, "")}"`
-			: truncateToWidth(entry.url?.replace(/^https?:\/\//, "") || "", 30, "");
+			? `"${truncateToWidth(terminalText(entry.query || ""), 28, "")}"`
+			: truncateToWidth(terminalText(entry.url?.replace(/^https?:\/\//, "") || ""), 30, "");
 
 	const duration = entry.endTime
 		? `${((entry.endTime - entry.startTime) / 1000).toFixed(1)}s`
@@ -727,19 +731,6 @@ function formatEntryLine(
  * several at once (one instance per session); clones are removed outright only when none
  * remains, and otherwise once no live session can have been given their paths. */
 const liveInstances = new Map<object, number>();
-
-function refreshUi(ctx: ExtensionContext): void {
-	closeCurator();
-	// Unsubscribe before clear() to avoid callback with stale ctx
-	widgetUnsubscribe?.();
-	widgetUnsubscribe = null;
-	activityMonitor.clear();
-	if (widgetVisible) {
-		// Re-subscribe with new ctx
-		widgetUnsubscribe = activityMonitor.onUpdate(() => updateWidget(ctx));
-		updateWidget(ctx);
-	}
-}
 
 export default function (pi: ExtensionAPI) {
 	const initConfig = loadConfigForExtensionInit();
@@ -804,8 +795,56 @@ export default function (pi: ExtensionAPI) {
 	const instance = {};
 	const pendingFetches = new Map<string, AbortController>();
 	let sessionActive = false;
-	/** Ids of the results this instance's session holds in memory. */
+	/** Ids of the results this instance's session holds in memory: the only ones it may read. */
 	const ownedResults = new Set<string>();
+
+	// Curator, window, and widget state is this instance's too: one session's start must not close
+	// another's curator or widget.
+	let widgetVisible = false;
+	let widgetUnsubscribe: (() => void) | null = null;
+	const pendingCurates = new Map<string, PendingCurate>();
+	const activeCurators = new Map<string, CuratorServerHandle>();
+	const glimpseWins = new Map<string, GlimpseWindow>();
+
+	function closeCurator(callId?: string): void {
+		if (callId !== undefined) {
+			const win = glimpseWins.get(callId);
+			glimpseWins.delete(callId);
+			try { win?.close(); } catch {}
+			pendingCurates.get(callId)?.cancel("stale");
+			pendingCurates.delete(callId);
+			const curator = activeCurators.get(callId);
+			activeCurators.delete(callId);
+			try { curator?.close(); } catch {}
+			return;
+		}
+
+		for (const win of glimpseWins.values()) {
+			try { win.close(); } catch {}
+		}
+		glimpseWins.clear();
+		for (const pc of pendingCurates.values()) {
+			try { pc.cancel("stale"); } catch {}
+		}
+		pendingCurates.clear();
+		for (const curator of activeCurators.values()) {
+			try { curator.close(); } catch {}
+		}
+		activeCurators.clear();
+	}
+
+	function refreshUi(ctx: ExtensionContext): void {
+		closeCurator();
+		// Unsubscribe before clear() to avoid callback with stale ctx
+		widgetUnsubscribe?.();
+		widgetUnsubscribe = null;
+		activityMonitor.clear();
+		if (widgetVisible) {
+			// Re-subscribe with new ctx
+			widgetUnsubscribe = activityMonitor.onUpdate(() => updateWidget(ctx));
+			updateWidget(ctx);
+		}
+	}
 
 	function abortPendingFetches(): void {
 		for (const controller of pendingFetches.values()) {
@@ -892,7 +931,7 @@ export default function (pi: ExtensionAPI) {
 					pi.sendMessage(
 						{
 							customType: "web-search-error",
-							content: `Content fetch failed [${fetchId}]: ${message}`,
+							content: terminalText(`Content fetch failed [${fetchId}]: ${message}`),
 							display: true,
 						},
 						{ triggerTurn: false },
@@ -913,6 +952,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		startBackgroundFetch,
 		answerFromPage: (request, ctx, signal) => answerFromPage(request, ctx!, signal),
+		ownsResult: (id) => ownedResults.has(id),
 	});
 	const buildSearchReturn = core.buildSearchReturn;
 
@@ -986,7 +1026,7 @@ export default function (pi: ExtensionAPI) {
 		signal?: AbortSignal,
 		modelOverride?: string,
 		feedback?: string,
-	): Promise<{ summary: string; meta: SummaryMeta }> {
+	): Promise<SummaryDraft> {
 		if (retrievalOnly.enabled) throw retrievalOnlyError("Summary generation", retrievalOnly);
 		const selectedResults: QueryResultData[] = [];
 		for (const qi of selectedQueryIndices) {
@@ -1178,14 +1218,14 @@ export default function (pi: ExtensionAPI) {
 								content: [{ type: "text", text: "Generating summary draft..." }],
 								details: { phase: "generating-summary", progress: 0.9, curatorUrl: pc.curatorUrl, timeoutSeconds: pc.timeoutSeconds, shortcut: curateKey },
 							});
-							const draft = await generateSummaryForSelectedIndices(
+							const draft = await withCuratorUsage(pc, () => generateSummaryForSelectedIndices(
 								selectedQueryIndices,
 								pc.searchResults,
 								pc.summaryContext,
 								summarizeSignal,
 								model,
 								feedback,
-							);
+							));
 							if (pendingCurates.get(callId) !== pc) throw new Error("Curator session is no longer active.");
 							pc.onUpdate?.({
 								content: [{ type: "text", text: "Summary draft ready — waiting for approval..." }],
@@ -1297,7 +1337,7 @@ export default function (pi: ExtensionAPI) {
 					async onRewriteQuery(query, rewriteSignal) {
 						return runWithProxy(pc.proxy, async () => {
 							if (pendingCurates.get(callId) !== pc) throw new Error("Curator session is no longer active.");
-							return rewriteSearchQuery(query, pc.summaryContext, rewriteSignal, readHelperModelKey("queryRewriteModel"));
+							return (await withCuratorUsage(pc, () => rewriteSearchQuery(query, pc.summaryContext, rewriteSignal, readHelperModelKey("queryRewriteModel")))).text;
 						});
 					},
 				},
@@ -1415,7 +1455,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		nestedSearchCallIds.clear();
 		startSession(ctx);
-		void showUpgradeNotice(ctx).catch((error) => console.error("Failed to show the pi-web-access upgrade notice:", error));
 	});
 	pi.on("session_tree", async (_event, ctx) => { nestedSearchCallIds.clear(); startSession(ctx); });
 
@@ -1579,7 +1618,7 @@ export default function (pi: ExtensionAPI) {
 					pc.abortSearches();
 					signal?.removeEventListener("abort", onAbort);
 					pendingCurates.delete(callId);
-					resolvePromise(value);
+					resolvePromise(pc.usage ? { ...value, usage: combineUsage(value.usage, pc.usage) } : value);
 				};
 
 				const cancel = (reason: "user" | "stale" = "stale") => {
@@ -1737,14 +1776,15 @@ export default function (pi: ExtensionAPI) {
 						getSummaryInstructions(),
 						{ preferredFallback: summaryModelChoices.preferredFallback },
 					);
-					return { approvedSummary: generated.summary, summaryMeta: generated.meta };
+					return { approvedSummary: generated.summary, summaryMeta: generated.meta, usage: generated.usage };
 				};
 			}
 			return core.webSearch(params, signal, { extensionContext: ctx, onUpdate, summarize, awaitContent: nested, browserCookieConsent: browserCookieConsent(ctx) });
 			}));
 		},
 
-		renderCall(args, theme) {
+		renderCall(rawArgs, theme) {
+			const args = terminalSafe(rawArgs);
 			const input = args as { query?: unknown; queries?: unknown };
 			const rawQueryList: unknown[] = Array.isArray(input.queries)
 				? input.queries
@@ -1767,7 +1807,8 @@ export default function (pi: ExtensionAPI) {
 			return new Text(lines.join("\n"), 0, 0);
 		},
 
-		renderResult(result, { expanded, isPartial }, theme) {
+		renderResult(rawResult, { expanded, isPartial }, theme) {
+			const result = terminalSafeResult(rawResult);
 			type QueryDetail = {
 				query: string;
 				provider: string | null;
@@ -2074,7 +2115,8 @@ export default function (pi: ExtensionAPI) {
 			return markToolError(await core.fetchContent(params, signal, { extensionContext: ctx, onUpdate, browserCookieConsent: browserCookieConsent(ctx) }));
 		},
 
-		renderCall(args, theme) {
+		renderCall(rawArgs, theme) {
+			const args = terminalSafe(rawArgs);
 			let normalized: ReturnType<typeof normalizeFetchContentParams>;
 			try {
 				normalized = normalizeFetchContentParams(args);
@@ -2126,7 +2168,8 @@ export default function (pi: ExtensionAPI) {
 			return new Text(lines.join("\n"), 0, 0);
 		},
 
-		renderResult(result, { expanded, isPartial }, theme) {
+		renderResult(rawResult, { expanded, isPartial }, theme) {
+			const result = terminalSafeResult(rawResult);
 			const details = result.details as {
 				urlCount?: number;
 				successful?: number;
@@ -2242,7 +2285,8 @@ export default function (pi: ExtensionAPI) {
 			return markToolError(await core.getSearchContent(rawParams));
 		},
 
-		renderCall(args, theme) {
+		renderCall(rawArgs, theme) {
+			const args = terminalSafe(rawArgs);
 			const { responseId, query, queryIndex, url, urlIndex, offset, findText } = args as {
 				responseId: string;
 				query?: string;
@@ -2265,7 +2309,8 @@ export default function (pi: ExtensionAPI) {
 			return new Text(theme.fg("toolTitle", theme.bold("get_content ")) + theme.fg("accent", target || responseId.slice(0, 8)), 0, 0);
 		},
 
-		renderResult(result, { expanded }, theme) {
+		renderResult(rawResult, { expanded }, theme) {
+			const result = terminalSafeResult(rawResult);
 			const details = result.details as {
 				error?: string;
 				query?: string;
@@ -2379,7 +2424,7 @@ export default function (pi: ExtensionAPI) {
 			function sendFollowUpFromReturn(payload: ReturnType<typeof buildSearchReturn>) {
 				pi.sendMessage({
 					customType: "web-search-results",
-					content: payload.content,
+					content: terminalSafe(payload.content),
 					display: true,
 					details: payload.details,
 				}, { triggerTurn: true, deliverAs: "followUp" });
@@ -2404,7 +2449,8 @@ export default function (pi: ExtensionAPI) {
 							if (commandHandle && !isCommandActive()) {
 								throw new Error("Curator session is no longer active.");
 							}
-							return generateSummaryForSelectedIndices(
+							// A command has no tool result to bill, so its nested usage is dropped here.
+							const { usage: _usage, ...draft } = await generateSummaryForSelectedIndices(
 								selectedQueryIndices,
 								collected,
 								summaryContext,
@@ -2412,6 +2458,7 @@ export default function (pi: ExtensionAPI) {
 								model,
 								feedback,
 							);
+							return draft;
 						},
 						onSubmit(payload) {
 							if (commandHandle && !isCommandActive()) return;
@@ -2499,7 +2546,7 @@ export default function (pi: ExtensionAPI) {
 							if (commandHandle && !isCommandActive()) {
 								throw new Error("Curator session is no longer active.");
 							}
-							return rewriteSearchQuery(query, summaryContext, rewriteSignal, readHelperModelKey("queryRewriteModel"));
+							return (await rewriteSearchQuery(query, summaryContext, rewriteSignal, readHelperModelKey("queryRewriteModel"))).text;
 						},
 					},
 				);
@@ -2794,7 +2841,7 @@ export default function (pi: ExtensionAPI) {
 				return `[${r.id.slice(0, 6)}] ${r.type} - ${ageStr}`;
 			});
 
-			const choice = await ctx.ui.select("Stored Search Results", options);
+			const choice = await ctx.ui.select("Stored Search Results", options.map(terminalText));
 			if (!choice) return;
 
 			const match = choice.match(/^\[([a-z0-9]+)\]/);
@@ -2835,7 +2882,7 @@ export default function (pi: ExtensionAPI) {
 						info += `... and ${urlItems.length - 10} more\n`;
 					}
 				}
-				ctx.ui.notify(info, "info");
+				ctx.ui.notify(terminalText(info), "info");
 			}
 		},
 	});

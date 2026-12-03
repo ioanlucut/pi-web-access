@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import {
 	hasCredentialSource,
 	resolveCredential,
@@ -45,13 +46,8 @@ function loadConfig(): DatalabConfig {
 	}
 
 	const rawText = readFileSync(CONFIG_PATH, "utf-8");
-	try {
-		cachedConfig = JSON.parse(rawText) as DatalabConfig;
-		return cachedConfig;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	cachedConfig = parseConfigJson(rawText, CONFIG_PATH) as DatalabConfig;
+	return cachedConfig;
 }
 
 function normalizeString(value: unknown): string | null {

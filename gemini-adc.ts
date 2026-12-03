@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { createSign } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -30,16 +31,11 @@ function loadConfig(): GeminiAdcConfig {
 		return cachedConfig;
 	}
 	const raw = readFileSync(CONFIG_PATH, "utf-8");
-	try {
-		const parsed = JSON.parse(raw);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			throw new Error("config root must be an object");
-		}
-		cachedConfig = parsed as GeminiAdcConfig;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
+	const parsed = parseConfigJson(raw, CONFIG_PATH);
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error(`Failed to parse ${CONFIG_PATH}: config root must be an object`);
 	}
+	cachedConfig = parsed as GeminiAdcConfig;
 	return cachedConfig;
 }
 
@@ -124,8 +120,8 @@ function requiredString(record: Record<string, unknown>, name: string, context: 
 	return value;
 }
 
-function parseAdcFile(raw: string): AdcFile {
-	const parsed = objectRecord(JSON.parse(raw));
+function parseAdcFile(raw: string, path: string): AdcFile {
+	const parsed = objectRecord(parseConfigJson(raw, path));
 	if (!parsed) throw new Error("credential root must be an object");
 	const type = stringField(parsed, "type") ?? "authorized_user";
 	if (type === "authorized_user") {
@@ -176,7 +172,7 @@ async function loadAdcFile(): Promise<AdcFile> {
 	}
 	const raw = readFileSync(path, "utf-8");
 	try {
-		return parseAdcFile(raw);
+		return parseAdcFile(raw, path);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		throw new Error(`Failed to parse Google Application Default Credentials file at ${path}: ${message}`);

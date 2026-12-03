@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomain } from "./domain-filter-normalization.ts";
+import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import type { SearchOptions, SearchResponse, SearchResult } from "./perplexity.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
 import { getWebSearchConfigPath } from "./utils.ts";
@@ -65,13 +67,8 @@ function loadConfig(): WebSearchConfig {
 	}
 
 	const raw = readFileSync(CONFIG_PATH, "utf-8");
-	try {
-		cachedConfig = JSON.parse(raw) as WebSearchConfig;
-		return cachedConfig;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	cachedConfig = parseConfigJson(raw, CONFIG_PATH) as WebSearchConfig;
+	return cachedConfig;
 }
 
 function resolveConfiguredSearchModel(value: unknown): string | undefined {
@@ -354,10 +351,7 @@ function extractSearchResults(output: unknown[], citations: unknown, numResults:
 
 	addSources(results, seenUrls, citations);
 
-	if (typeof numResults === "number" && Number.isFinite(numResults) && numResults > 0) {
-		return results.slice(0, Math.min(Math.floor(numResults), 20));
-	}
-	return results;
+	return results.slice(0, normalizeSearchResultCount(numResults));
 }
 
 export async function searchWithXai(
@@ -430,7 +424,7 @@ export async function searchWithXai(
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		const redactedMessage = redactCredential(message, auth.apiKey);
-		if (redactedMessage.toLowerCase().includes("abort")) {
+		if (options.signal?.aborted) {
 			activityMonitor.logComplete(activityId, 0);
 		} else {
 			activityMonitor.logError(activityId, redactedMessage);

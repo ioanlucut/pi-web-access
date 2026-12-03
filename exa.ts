@@ -1,8 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent, ExtractOptions } from "./extract.ts";
 import type { SearchOptions, SearchResponse } from "./perplexity.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
+import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import { loadFetchContentDomainPolicy, loadSsrfConfig, validateRemoteUrl } from "./ssrf-protection.ts";
 import { fetchWithCredentialRedirects, getWebSearchConfigPath, isRecord, resolveApiBaseUrl } from "./utils.ts";
 
@@ -65,13 +67,8 @@ function loadConfig(): WebSearchConfig {
 	}
 
 	const raw = readFileSync(CONFIG_PATH, "utf-8");
-	try {
-		cachedConfig = JSON.parse(raw) as WebSearchConfig;
-		return cachedConfig;
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	cachedConfig = parseConfigJson(raw, CONFIG_PATH) as WebSearchConfig;
+	return cachedConfig;
 }
 
 async function getApiKey(signal?: AbortSignal): Promise<string | null> {
@@ -138,7 +135,7 @@ function exaSearchArgs(query: string, options: ExaSearchOptions): Record<string,
 	return {
 		query,
 		type: "auto",
-		numResults: options.numResults ?? 5,
+		numResults: normalizeSearchResultCount(options.numResults),
 		...mapDomainFilter(options.domainFilter),
 		...(options.category ? { category: options.category } : {}),
 		...(startDate ? { startPublishedDate: startDate } : {}),
@@ -404,10 +401,6 @@ function buildMcpQuery(query: string, options: ExaSearchOptions): string {
 	return parts.join(" ");
 }
 
-function isAbortMessage(message: string): boolean {
-	return message.toLowerCase().includes("abort");
-}
-
 function parseJsonMcpResults(text: string): ExaSearchResponse["results"] | null {
 	try {
 		const results = (JSON.parse(text) as ExaSearchResponse).results;
@@ -457,7 +450,8 @@ async function searchWithFilteredExaMcp(
 			textMaxCharacters: options.includeContent ? 50000 : 3000,
 		}, options.signal);
 	} catch (err) {
-		if (isAbortMessage(err instanceof Error ? err.message : String(err))) throw err;
+		// Only caller cancellation stops here; an advanced-tool deadline still tries the basic tool.
+		if (options.signal?.aborted) throw err;
 		// The basic tool ignores every argument except query/numResults, so the
 		// filters degrade into the query text.
 		return toMcpSearchResponse(await callExaMcp(EXA_MCP_BASIC_TOOL, basicArgs, options.signal), options);
@@ -468,7 +462,7 @@ async function searchWithFilteredExaMcp(
 
 async function searchWithExaMcp(query: string, options: ExaSearchOptions = {}): Promise<SearchResponse> {
 	const activityId = activityMonitor.logStart({ type: "api", query });
-	const basicArgs = { query: buildMcpQuery(query, options), numResults: options.numResults ?? 5 };
+	const basicArgs = { query: buildMcpQuery(query, options), numResults: normalizeSearchResultCount(options.numResults) };
 	const filtered = !!options.includeContent || !!options.recencyFilter || !!options.domainFilter?.length || !!options.category;
 
 	try {
@@ -479,7 +473,7 @@ async function searchWithExaMcp(query: string, options: ExaSearchOptions = {}): 
 		return response;
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		if (isAbortMessage(message)) {
+		if (options.signal?.aborted) {
 			activityMonitor.logComplete(activityId, 0);
 		} else {
 			activityMonitor.logError(activityId, message);
@@ -542,7 +536,7 @@ export async function searchWithExa(query: string, options: ExaSearchOptions = {
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		const redactedMessage = redactCredential(message, apiKey);
-		if (isAbortMessage(redactedMessage)) {
+		if (options.signal?.aborted) {
 			activityMonitor.logComplete(activityId, 0);
 		} else {
 			activityMonitor.logError(activityId, redactedMessage);

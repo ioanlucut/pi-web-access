@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { parseConfigJson } from "./config-json.ts";
 import { getWebSearchConfigPath } from "./utils.ts";
 
 const CONFIG_PATH = getWebSearchConfigPath();
@@ -7,13 +8,8 @@ type FeatureConfig = { image?: { enabled?: unknown } };
 
 function loadFeatureConfig(): FeatureConfig {
 	if (!existsSync(CONFIG_PATH)) return {};
-	try {
-		const raw: unknown = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-		return raw && typeof raw === "object" ? raw as FeatureConfig : {};
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${CONFIG_PATH}: ${message}`);
-	}
+	const raw = parseConfigJson(readFileSync(CONFIG_PATH, "utf-8"), CONFIG_PATH);
+	return raw && typeof raw === "object" ? raw as FeatureConfig : {};
 }
 
 export function isImageEnabled(): boolean {
