@@ -5,7 +5,7 @@
 # Pi Web Access
 
 > [!NOTE]
-> **This is a fork** of [pi-web-access](https://github.com/nicobailon/pi-web-access). Branch `local_changes` is upstream `main` after `0.48.0` (`4427fb2`) plus one commit of fixes:
+> **This is a fork** of [pi-web-access](https://github.com/nicobailon/pi-web-access/tree/4427fb2044adcd176ced091dc82ff787f3b039ff). Branch `local_changes` is upstream `main` after `0.48.0` (`4427fb2`) plus one commit of fixes:
 >
 > | Change | Why |
 > | --- | --- |
