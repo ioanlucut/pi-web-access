@@ -4,7 +4,18 @@
 
 # Pi Web Access
 
-Fork of [`nicobailon/pi-web-access`](https://github.com/nicobailon/pi-web-access) with local security, cancellation, and result-retention fixes. Load it from a local clone: `{ "packages": ["/path/to/pi-web-access"] }`.
+> [!NOTE]
+> **This is a fork** of [nicobailon/pi-web-access](https://github.com/nicobailon/pi-web-access). Branch `local_changes` is upstream `0.47.0` plus one commit of fixes:
+>
+> | Change | Why |
+> | --- | --- |
+> | Check the connected address on every direct hop of a fetch, and on redirects that leave a configured search API | a redirect or DNS rebinding cannot reach private networks |
+> | Cancel searches and fetches from the caller's signal | `Esc` stops the network work, not only the tool call |
+> | Keep search results per Pi session, bounded to 512 entries and 64 MiB | one session cannot read another's results; memory stays bounded |
+> | Strip terminal control and bidi characters from shown text | fetched pages cannot rewrite the terminal |
+> | Detect Pi's proxy dispatcher across class renames | the SSRF guard keeps working behind a proxy after Pi updates |
+>
+> `npm run test:fork` runs the fork's tests (191). 70 of upstream's 1,605 `node --test` tests still expect upstream behaviour. Load it from a clone: `{ "packages": ["/path/to/pi-web-access"] }`. Everything below is upstream's README.
 
 **Web search, content extraction, and video understanding for Pi agent. OpenAI/Codex search, zero-config Exa search, Brave, Parallel, TinyFish, Searchinfinity, Querit, Tavily, Firecrawl, Jina, Kagi, Bocha, Ollama, AnySearch, Valyu, xAI/Grok, Mistral, Linkup, self-hosted SearXNG, degoog metasearch, self-hosted Crawl4AI extraction, keyless DuckDuckGo, keyless Keenable, optional browser-cookie Gemini Web, Kimi Code Plan search, any other search API you add in config, or bring your own API keys.**
 
